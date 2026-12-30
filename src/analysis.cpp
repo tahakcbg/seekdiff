@@ -128,6 +128,8 @@ struct Reader {
             add(bound, len);
             file.required_size = std::max(file.required_size, bound);
             opened.insert(path);
+            if (get && (status == 200 || status == 206))
+                file.selections.emplace_back(off, bound);
         }
         if (written) {
             file.points.emplace_back(off, 1);
@@ -173,6 +175,7 @@ struct Reader {
                 require(f.size >= f.required_size && (!f.full_size || f.size == *f.full_size),
                         "inconsistent file size");
             }
+            std::sort(f.selections.begin(), f.selections.end());
             std::sort(f.points.begin(), f.points.end());
             auto &unique = f.metrics["unique"];
             for (auto s : differences({}, f.points))

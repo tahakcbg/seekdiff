@@ -65,7 +65,11 @@ def workload(mode):
         signal.pause()
     elif mode != "empty":
         request(c, "HEAD", "/a?key=secret", Authorization="secret")
-        request(c, Range="bytes=0-5")
+        if mode == "split":
+            request(c, Range="bytes=0-2")
+            request(c, Range="bytes=3-5")
+        else:
+            request(c, Range="bytes=0-5")
         if mode == "after":
             request(c, Range="bytes=3-")
             request(c, path="/b")
@@ -217,6 +221,15 @@ class Integration(unittest.TestCase):
         command("check", "--baseline", a, "--max-get-increase", "0", changed, expected=2)
         command("check", "--baseline", a, "--max-get-increase", "0", changed,
                 "--allow-fixture-changes")
+
+    def test_preserve_boundaries(self):
+        diff = json.loads(command("compare", self.record("before"), self.record("split"), "--json"))
+        file = diff["files"]["/a"]
+        self.assertEqual(file["ranges"], [])
+        self.assertEqual(file["selections"], [
+            {"start": 0, "end": 3, "before": 0, "after": 1},
+            {"start": 0, "end": 6, "before": 1, "after": 0},
+            {"start": 3, "end": 6, "before": 0, "after": 1}])
 
     def test_invalid(self):
         a = self.record("before")

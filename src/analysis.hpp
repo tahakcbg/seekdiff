@@ -23,6 +23,7 @@ struct Profile {
                        {"partial", 0},  {"errors", 0},  {"interrupted", 0}, {"bytes", 0},
                        {"unique", 0},   {"repeated", 0}};
     Points points;
+    std::vector<std::pair<Num, Num>> selections;
     std::string hash;
     Num size = -1;
     Num required_size = 0;
