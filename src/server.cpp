@@ -188,6 +188,12 @@ http::response<http::empty_body> header(const Reply &p, const Request &r) {
     return h;
 }
 
+struct Client {
+    beast::tcp_stream stream;
+    bool active = false;
+    explicit Client(tcp::socket socket) : stream(std::move(socket)) {}
+};
+
 struct Server {
     Root root;
     Trace trace;
@@ -196,7 +202,7 @@ struct Server {
     net::signal_set signals{io, SIGINT, SIGTERM, SIGCHLD};
     net::steady_timer deadline{io};
     Child child;
-    std::map<Num, std::shared_ptr<beast::tcp_stream>> clients;
+    std::map<Num, Client> clients;
     Clock::time_point start = Clock::now();
     Num requests = 0;
     int result = 0, interrupted = 0;
@@ -206,7 +212,8 @@ struct Server {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
     }
 
-    awaitable<void> session(beast::tcp_stream &stream, Num id) {
+    awaitable<void> session(Client &client, Num id) {
+        auto &stream = client.stream;
         beast::flat_buffer buffer(32768);
         std::array<char, 65536> data;
         beast::error_code ec;
@@ -230,6 +237,7 @@ struct Server {
                 }
                 break;
             }
+            client.active = true;
             auto begin = now(), number = ++requests;
             auto &req = parser.get();
             auto reply = prepare(root, req);
@@ -263,6 +271,7 @@ struct Server {
                              {"complete", !ec && written == body},
                              {"start_ns", begin},
                              {"end_ns", now()}});
+            client.active = false;
             if (ec || !res.keep_alive())
                 break;
         }
@@ -275,15 +284,20 @@ struct Server {
             auto socket = co_await listener.async_accept(net::redirect_error(use_awaitable, ec));
             if (!listener.is_open())
                 break;
+            if (ec == net::error::connection_aborted)
+                continue;
             if (ec)
                 throw boost::system::system_error(ec);
             if (clients.size() >= 128)
                 continue;
-            socket.set_option(tcp::no_delay(true));
-            auto stream = std::make_shared<beast::tcp_stream>(std::move(socket));
-            clients.emplace(++id, stream);
-            net::co_spawn(io, session(*stream, id), [this, id](std::exception_ptr err) {
+            socket.set_option(tcp::no_delay(true), ec);
+            if (ec)
+                continue;
+            auto &client = clients.try_emplace(++id, std::move(socket)).first->second;
+            net::co_spawn(io, session(client, id), [this, id](std::exception_ptr err) {
                 clients.erase(id);
+                if (!listener.is_open() && clients.empty())
+                    deadline.cancel();
                 if (err)
                     std::rethrow_exception(err);
             });
@@ -293,8 +307,18 @@ struct Server {
         listener.close();
         deadline.cancel();
         signals.cancel();
-        for (auto &[id, stream] : clients)
-            stream->close();
+        for (auto &[id, client] : clients) {
+            if (trace || !client.active)
+                client.stream.close();
+        }
+        if (!trace && !clients.empty()) {
+            deadline.expires_after(2s);
+            deadline.async_wait([this](beast::error_code ec) {
+                if (!ec)
+                    for (auto &[id, client] : clients)
+                        client.stream.close();
+            });
+        }
     }
     void watch() {
         signals.async_wait([this](beast::error_code ec, int sig) {
@@ -342,11 +366,18 @@ int run(const char *path, const char *output, char **command) {
     server.io.run();
     if (output) {
         auto elapsed = server.now();
+        server.signals.remove(SIGCHLD);
+        server.io.restart();
+        server.signals.async_wait([](beast::error_code ec, int sig) {
+            if (!ec && sig != SIGCHLD)
+                throw std::runtime_error("interrupted while fingerprinting");
+        });
+        auto files = server.root.fingerprints([&] { server.io.poll(); });
         server.trace.write({{"end", true},
                             {"requests", server.requests},
                             {"elapsed_ns", elapsed},
                             {"exit", server.result},
-                            {"files", server.root.fingerprints()}});
+                            {"files", std::move(files)}});
         server.trace.publish();
         std::cerr << "seekdiff: " << server.requests << " requests, exit " << server.result << ", "
                   << output << "\n";

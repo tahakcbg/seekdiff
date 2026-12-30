@@ -51,9 +51,13 @@ def workload(mode):
             list(pool.map(read, range(120)))
     elif mode == "reset":
         c.request("GET", "/medium")
-        c.getresponse().read(512)
+        response = c.getresponse()
+        response.read(512)
+        second = connection(url)
+        request(second, "HEAD")
+        second.close()
+        response.close()
         c.close()
-        request(c, "HEAD")
     elif mode == "head":
         request(c, "HEAD")
     elif mode == "other":
@@ -103,6 +107,7 @@ class Integration(unittest.TestCase):
             self.assertEqual(p.wait(timeout=4), 0)
             p.stdout.close()
 
+        self.server = p
         self.addCleanup(shutdown)
         url = p.stdout.readline().strip()
         self.assertTrue(url.startswith("http://127.0.0.1:"))
@@ -169,6 +174,27 @@ class Integration(unittest.TestCase):
             s.sendall(b"GET / HTTP/1.1\r\nbad header\r\n\r\n")
             self.assertIn(b"400", s.recv(4096))
 
+    def test_drain(self):
+        size = 8 * 1024**2
+        with (self.root / "medium").open("wb") as f:
+            f.truncate(size)
+        c = self.serve()
+        c.request("GET", "/medium")
+        response = c.getresponse()
+        self.server.terminate()
+        self.assertEqual(len(response.read()), size)
+
+    def test_mutation(self):
+        trace = self.base / "output"
+        trace.write_text("previous")
+        command("record", "--root", self.root, "--output", trace, "--", sys.executable,
+                "-c", "import http.client,sys,os; "
+                "c=http.client.HTTPConnection(os.environ['SEEKDIFF_URL'].split('//')[1]); "
+                "c.request('GET','/a'); c.getresponse().read(); "
+                "open(sys.argv[1], 'wb').write(b'changed')", self.root / "a", expected=2)
+        self.assertEqual(trace.read_text(), "previous")
+        self.assertFalse(list(self.base.glob("output.*")))
+
     def test_sparse(self):
         with (self.root / "large").open("wb") as f:
             f.seek(BIG)
@@ -193,6 +219,7 @@ class Integration(unittest.TestCase):
         self.assertFalse(event["complete"])
         self.assertLess(event["written"], event["length"])
         totals = json.loads(command("inspect", trace, "--json"))["totals"]
+        self.assertEqual(totals["peak"], 2)
         self.assertEqual(totals["interrupted"], 1)
         self.assertEqual(totals["unique"], event["written"])
 

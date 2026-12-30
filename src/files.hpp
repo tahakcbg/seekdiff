@@ -1,6 +1,7 @@
 #pragma once
 #include "http.hpp"
 #include <boost/json.hpp>
+#include <functional>
 #include <map>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -38,6 +39,6 @@ class Root {
   public:
     Root(const char *path, bool record);
     File open_file(const std::string &path);
-    json::object fingerprints();
+    json::object fingerprints(const std::function<void()> &checkpoint);
 };
 }
