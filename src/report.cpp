@@ -49,6 +49,8 @@ void table(const Metrics *before, const Metrics &after) {
 }
 int report(const Run *before, const Run &after, const Options &options) {
     const bool checking = !options.limits.empty();
+    if (checking && !before)
+        throw std::invalid_argument("check requires a baseline");
     bool failed = false;
     std::string error;
     if (before && (before->exit || after.exit))

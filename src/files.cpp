@@ -42,7 +42,8 @@ std::string sha256(const File &file) {
         throw std::runtime_error("cannot initialize SHA-256");
     std::array<char, 262144> data;
     for (Num pos = 0; pos < file.size;) {
-        auto n = read_at(file.fd.value, data.data(), data.size(), pos);
+        auto count = std::min<Num>(file.size - pos, data.size());
+        auto n = read_at(file.fd.value, data.data(), static_cast<size_t>(count), pos);
         if (n <= 0 || EVP_DigestUpdate(ctx.get(), data.data(), static_cast<size_t>(n)) != 1)
             throw std::runtime_error("fixture fingerprint failed");
         pos += n;
@@ -100,6 +101,8 @@ Root::Root(const char *path, bool record)
 }
 File Root::open_file(const std::string &path) {
     std::string_view rest(path);
+    if (rest.empty())
+        return File{};
     Fd file;
     while (!rest.empty()) {
         rest.remove_prefix(1);
@@ -108,13 +111,14 @@ File Root::open_file(const std::string &path) {
         int flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
         if (sep != rest.npos)
             flags |= O_DIRECTORY;
-        file = Fd(openat(file.value < 0 ? root.value : file.value, name.c_str(), flags));
-        if (file.value < 0) {
+        Fd next(openat(file.value < 0 ? root.value : file.value, name.c_str(), flags));
+        if (next.value < 0) {
             if (errno == ENOENT || errno == ENOTDIR || errno == ELOOP || errno == EACCES ||
                 errno == ENAMETOOLONG)
                 return File{};
             throw std::system_error(errno, std::generic_category(), "open " + path);
         }
+        file = std::move(next);
         if (sep == rest.npos)
             break;
         rest.remove_prefix(sep);
