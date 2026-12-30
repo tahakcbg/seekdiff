@@ -1,3 +1,4 @@
+import argparse
 from pathlib import Path
 
 import numpy as np
@@ -30,6 +31,10 @@ def generate(size, layout):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--small", action="store_true", help="only generate the 65,536-row file")
+    args = parser.parse_args()
     generate("small", "original")
-    generate("large", "original")
-    generate("large", "grouped")
+    if not args.small:
+        generate("large", "original")
+        generate("large", "grouped")
