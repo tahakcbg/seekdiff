@@ -1,0 +1,253 @@
+import concurrent.futures
+import http.client
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+from urllib.parse import urlsplit
+
+
+BIN = sys.argv.pop(1)
+DATA = b"abcdefghij"
+BIG = 2**32 + 100
+
+
+def command(*args, expected=0):
+    p = subprocess.run([BIN, *args], capture_output=True, text=True, timeout=20)
+    if p.returncode != expected:
+        raise AssertionError((p.args, p.returncode, p.stdout, p.stderr))
+    return p.stdout
+
+
+def connection(url):
+    return http.client.HTTPConnection(urlsplit(url).netloc, timeout=5)
+
+
+def request(c, method="GET", path="/a", **headers):
+    c.request(method, path, headers=headers)
+    r = c.getresponse()
+    return r.status, r.headers, r.read()
+
+
+def workload(mode):
+    url = os.environ["SEEKDIFF_URL"]
+
+    def read(i):
+        c = connection(url)
+        start = i % 6
+        code, headers, data = request(c, Range=f"bytes={start}-{start + 4}")
+        c.close()
+        if code != 206 or data != DATA[start:start + 5]:
+            raise ValueError("bad concurrent read")
+
+    c = connection(url)
+    if mode == "parallel":
+        with concurrent.futures.ThreadPoolExecutor(12) as pool:
+            list(pool.map(read, range(120)))
+    elif mode == "reset":
+        c.request("GET", "/medium")
+        c.getresponse().read(512)
+        c.close()
+        request(c, "HEAD")
+    elif mode == "head":
+        request(c, "HEAD")
+    elif mode == "other":
+        request(c, path="/b")
+    elif mode == "fail":
+        sys.exit(7)
+    elif mode == "wait":
+        print("ready", flush=True)
+        signal.pause()
+    elif mode != "empty":
+        request(c, "HEAD", "/a?key=secret", Authorization="secret")
+        request(c, Range="bytes=0-5")
+        if mode == "after":
+            request(c, Range="bytes=3-")
+            request(c, path="/b")
+    c.close()
+
+
+class Integration(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.root = self.base / "root"
+        self.root.mkdir()
+        (self.root / "a").write_bytes(DATA)
+        (self.root / "b").write_bytes(b"hi")
+        (self.root / "empty").touch()
+
+    def record_args(self, mode):
+        return [BIN, "record", "--root", self.root, "--output", self.base / mode,
+                "--", sys.executable, __file__, "child", mode]
+
+    def record(self, mode, expected=0):
+        command(*self.record_args(mode)[1:], expected=expected)
+        return self.base / mode
+
+    def serve(self):
+        p = subprocess.Popen([BIN, "serve", self.root], stdout=subprocess.PIPE, text=True)
+
+        def shutdown():
+            p.terminate()
+            self.assertEqual(p.wait(timeout=4), 0)
+            p.stdout.close()
+
+        self.addCleanup(shutdown)
+        url = p.stdout.readline().strip()
+        self.assertTrue(url.startswith("http://127.0.0.1:"))
+        c = connection(url)
+        self.addCleanup(c.close)
+        return c
+
+    def test_http(self):
+        c = self.serve()
+        status, h, data = request(c, "HEAD", Range="bytes=1-3")
+        self.assertEqual((status, h["Content-Length"], data), (200, "10", b""))
+        sock = c.sock
+        self.assertEqual(h["Accept-Ranges"], "bytes")
+        for value, expected, body, content in [
+            ("bytes=0-0", 206, b"a", "bytes 0-0/10"),
+            ("bytes=7-", 206, b"hij", "bytes 7-9/10"),
+            ("bytes=-2", 206, b"ij", "bytes 8-9/10"),
+            ("bytes=7-999999999999999999999", 206, b"hij", "bytes 7-9/10"),
+            ("bytes=10-", 416, b"", "bytes */10"),
+            ("bytes=-0", 416, b"", "bytes */10"),
+            ("bytes=1-2,5-6", 200, DATA, None),
+            ("bytes=5-3", 200, DATA, None),
+            ("broken", 200, DATA, None),
+        ]:
+            code, fields, got = request(c, Range=value)
+            self.assertEqual((code, got, fields["Content-Range"]), (expected, body, content))
+            self.assertEqual(int(fields["Content-Length"]), len(body))
+            self.assertIs(c.sock, sock)
+        self.assertEqual(request(c, path="/empty")[2], b"")
+        self.assertEqual(request(c, path="/empty", Range="bytes=-1")[0], 416)
+        self.assertEqual(request(c, "POST")[0], 405)
+        self.assertEqual(request(c, path="/absent")[0], 404)
+        self.assertEqual(request(c, "GET", **{"Content-Length": "1"})[0], 400)
+
+    def test_validators(self):
+        c = self.serve()
+        _, fields, _ = request(c)
+        tag, modified = fields["ETag"], fields["Last-Modified"]
+        for headers, code in [
+            ({"If-Match": '"other"'}, 412),
+            ({"If-Match": "W/" + tag}, 412),
+            ({"If-None-Match": '"other", W/' + tag}, 304),
+            ({"If-None-Match": "*"}, 304),
+            ({"If-Range": tag}, 206),
+            ({"If-Range": "W/" + tag}, 200),
+            ({"If-Range": '"other"'}, 200),
+            ({"If-Modified-Since": modified}, 304),
+            ({"If-Unmodified-Since": "Sun, 06 Nov 1994 08:49:37 GMT"}, 412),
+            ({"If-None-Match": '"other"', "If-Modified-Since": modified}, 206),
+        ]:
+            self.assertEqual(request(c, Range="bytes=0-1", **headers)[0], code, headers)
+
+    def test_paths_and_parser(self):
+        (self.base / "private").write_bytes(b"secret")
+        (self.root / "outside").symlink_to(self.base)
+        (self.root / "link").symlink_to(self.base / "private")
+        (self.root / "a b").write_bytes(b"space")
+        c = self.serve()
+        for path in ("/../private", "/%2e%2E/private", "/link", "/outside/private",
+                     "/%2fprivate", "/a%00", "/a%5Cb", "//a", "/%"):
+            self.assertIn(request(c, path=path)[0], (400, 404))
+        self.assertEqual(request(c, path="/a%20b?q=x")[2], b"space")
+        with socket.create_connection((c.host, c.port), timeout=3) as s:
+            s.sendall(b"GET / HTTP/1.1\r\nbad header\r\n\r\n")
+            self.assertIn(b"400", s.recv(4096))
+
+    def test_sparse(self):
+        with (self.root / "large").open("wb") as f:
+            f.seek(BIG)
+            f.write(b"end")
+        c = self.serve()
+        status, fields, data = request(c, path="/large", Range=f"bytes={BIG}-")
+        self.assertEqual((status, data), (206, b"end"))
+        self.assertEqual(fields["Content-Range"], f"bytes {BIG}-{BIG+2}/{BIG+3}")
+
+    def test_parallel(self):
+        trace = self.record("parallel")
+        totals = json.loads(command("inspect", trace, "--json"))["totals"]
+        self.assertEqual((totals["get"], totals["bytes"], totals["unique"]), (120, 600, 10))
+        self.assertEqual(totals["connections"], 120)
+
+    def test_reset(self):
+        with (self.root / "medium").open("wb") as f:
+            f.truncate(32 * 1024**2)
+        trace = self.record("reset")
+        event = next(r for r in map(json.loads, trace.read_text().splitlines())
+                     if r.get("path") == "/medium")
+        self.assertFalse(event["complete"])
+        self.assertLess(event["written"], event["length"])
+        totals = json.loads(command("inspect", trace, "--json"))["totals"]
+        self.assertEqual(totals["interrupted"], 1)
+        self.assertEqual(totals["unique"], event["written"])
+
+    def test_compare_and_check(self):
+        a, b = self.record("before"), self.record("after")
+        self.assertNotIn("secret", a.read_text())
+        result = json.loads(command("compare", a, b, "--json"))
+        self.assertEqual(result["totals"]["bytes"], {"before": 6, "after": 15, "delta": 9})
+        self.assertEqual(result["totals"]["connections"]["after"], 1)
+        self.assertEqual(result["files"]["/b"]["state"], "new")
+        self.assertEqual(result["files"]["/a"]["ranges"], [
+            {"start": 3, "end": 6, "before": 1, "after": 2},
+            {"start": 6, "end": 10, "before": 0, "after": 1}])
+        command("check", "--baseline", a, "--max-get-increase", "200%", b)
+        obj = json.loads(command("check", "--baseline", a, "--max-bytes-increase", "9",
+                                 "--max-get-increase", "199%", b, "--json", expected=1))
+        self.assertTrue(obj["checks"]["bytes"]["passed"])
+        self.assertFalse(obj["checks"]["get"]["passed"])
+        command("check", "--baseline", self.record("head"), "--max-get-increase",
+                "100%", a, expected=1)
+        command("check", "--baseline", b, "--max-get-increase", "0", self.record("other"))
+        command("check", "--baseline", b, "--max-get-increase", "0", self.record("empty"),
+                expected=2)
+        (self.root / "a").write_bytes(b"0123456789")
+        changed = self.record("changed")
+        command("check", "--baseline", a, "--max-get-increase", "0", changed, expected=2)
+        command("check", "--baseline", a, "--max-get-increase", "0", changed,
+                "--allow-fixture-changes")
+
+    def test_invalid(self):
+        a = self.record("before")
+        for args in [[], ["serve", self.root / "missing"], ["record", "--root", self.root],
+                     ["record", "--root", self.root, "--output", a, "--", "/nonexistent/xyz"],
+                     ["inspect", a, a], ["compare", a], ["check", "--baseline", a, a],
+                     ["check", "--baseline", a, a, "--max-get-increase", "-2"]]:
+            command(*args, expected=2)
+        original = a.read_text()
+        for contents in ["", "{", original.replace('"seekdiff":1', '"seekdiff":2'),
+                         original.replace('"written":6', '"written":7'),
+                         original.replace('"offset":0', '"offset":-1'),
+                         original.replace('"length":6', '"length":9223372036854775807'),
+                         original + original]:
+            a.write_text(contents)
+            command("inspect", a, expected=2)
+
+    def test_failure_and_signal(self):
+        bad = self.record("fail", 7)
+        self.assertEqual(json.loads(command("inspect", bad, "--json"))["exit"], 7)
+        command("compare", bad, bad, expected=2)
+        command("check", "--baseline", bad, bad, "--max-get-increase", "0", expected=2)
+        with subprocess.Popen(self.record_args("wait"), stdout=subprocess.PIPE, text=True) as p:
+            self.assertEqual(p.stdout.readline(), "ready\n")
+            p.terminate()
+            self.assertEqual(p.wait(timeout=5), 143)
+        self.assertEqual(json.loads(command("inspect", self.base / "wait", "--json"))["exit"], 143)
+
+
+if __name__ == "__main__":
+    if BIN == "child":
+        workload(sys.argv[1])
+    else:
+        unittest.main(verbosity=2)
