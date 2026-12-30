@@ -1,0 +1,154 @@
+#include "files.hpp"
+#include <array>
+#include <fcntl.h>
+#include <memory>
+#include <openssl/evp.h>
+#include <system_error>
+
+namespace sd {
+namespace {
+constexpr char hex[] = "0123456789ABCDEF";
+int digit(char c) {
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+std::string decode(std::string_view s) {
+    std::string out;
+    while (!s.empty()) {
+        char c = s.front();
+        s.remove_prefix(1);
+        if (c == '%') {
+            if (s.size() < 2 || digit(s[0]) < 0 || digit(s[1]) < 0)
+                return {};
+            c = static_cast<char>(digit(s[0]) * 16 + digit(s[1]));
+            s.remove_prefix(2);
+        }
+        if (static_cast<unsigned char>(c) < 32 || c == 127 || c == '/' || c == '\\')
+            return {};
+        out += c;
+    }
+    if (out == "." || out == "..")
+        return {};
+    return out;
+}
+std::string sha256(const File &file) {
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    if (!ctx || EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1)
+        throw std::runtime_error("cannot initialize SHA-256");
+    std::array<char, 262144> data;
+    for (Num pos = 0; pos < file.size;) {
+        auto n = read_at(file.fd.value, data.data(), data.size(), pos);
+        if (n <= 0 || EVP_DigestUpdate(ctx.get(), data.data(), static_cast<size_t>(n)) != 1)
+            throw std::runtime_error("fixture fingerprint failed");
+        pos += n;
+    }
+    unsigned char digest[32];
+    if (EVP_DigestFinal_ex(ctx.get(), digest, nullptr) != 1)
+        throw std::runtime_error("SHA-256 failed");
+    std::string out;
+    for (auto c : digest) {
+        out += hex[c >> 4];
+        out += hex[c & 15];
+    }
+    return out;
+}
+}
+std::string canonical(std::string_view s) {
+    s = s.substr(0, s.find('?'));
+    std::string out;
+    while (!s.empty()) {
+        if (s.front() != '/')
+            return {};
+        s.remove_prefix(1);
+        auto sep = s.find('/');
+        auto name = decode(s.substr(0, sep));
+        if (name.empty())
+            return {};
+        out += '/';
+        for (char c : name) {
+            auto u = static_cast<unsigned char>(c);
+            if (std::isalnum(u) || c == '.' || c == '_' || c == '-' || c == '~')
+                out += c;
+            else {
+                out += '%';
+                out += hex[u >> 4];
+                out += hex[u & 15];
+            }
+        }
+        if (sep == s.npos)
+            break;
+        s.remove_prefix(sep);
+    }
+    return out;
+}
+ssize_t read_at(int fd, char *dest, size_t count, Num offset) {
+    ssize_t n;
+    do {
+        n = pread(fd, dest, count, offset);
+    } while (n < 0 && errno == EINTR);
+    return n;
+}
+Root::Root(const char *path, bool record)
+    : root(open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)), recording(record) {
+    if (root.value < 0)
+        throw std::system_error(errno, std::generic_category(), path);
+}
+File Root::open_file(const std::string &path) {
+    std::string_view rest(path);
+    Fd file;
+    while (!rest.empty()) {
+        rest.remove_prefix(1);
+        auto sep = rest.find('/');
+        auto name = decode(rest.substr(0, sep));
+        int flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
+        if (sep != rest.npos)
+            flags |= O_DIRECTORY;
+        file = Fd(openat(file.value < 0 ? root.value : file.value, name.c_str(), flags));
+        if (file.value < 0) {
+            if (errno == ENOENT || errno == ENOTDIR || errno == ELOOP || errno == EACCES ||
+                errno == ENAMETOOLONG)
+                return File{};
+            throw std::system_error(errno, std::generic_category(), "open " + path);
+        }
+        if (sep == rest.npos)
+            break;
+        rest.remove_prefix(sep);
+    }
+    struct stat st{};
+    if (fstat(file.value, &st))
+        throw std::system_error(errno, std::generic_category(), "stat " + path);
+    if (!S_ISREG(st.st_mode))
+        return File{};
+#ifdef __APPLE__
+    auto ct = st.st_ctimespec, mt = st.st_mtimespec;
+#else
+    auto ct = st.st_ctim, mt = st.st_mtim;
+#endif
+    auto stamp = std::to_string(st.st_dev) + "-" + std::to_string(st.st_ino) + "-" +
+                 std::to_string(st.st_size) + "-" + std::to_string(mt.tv_sec) + "-" +
+                 std::to_string(mt.tv_nsec) + "-" + std::to_string(ct.tv_sec) + "-" +
+                 std::to_string(ct.tv_nsec);
+    if (recording && stamps.try_emplace(path, stamp).first->second != stamp)
+        throw std::runtime_error("fixture changed: " + path);
+    return {std::move(file), st.st_size, mt.tv_sec,
+            "\"" + std::to_string(std::hash<std::string>{}(stamp)) + "\""};
+}
+json::object Root::fingerprints() {
+    json::object files;
+    for (const auto &[path, stamp] : stamps) {
+        auto file = open_file(path);
+        if (file.fd.value < 0)
+            throw std::runtime_error("fixture disappeared: " + path);
+        auto digest = sha256(file);
+        if (open_file(path).fd.value < 0)
+            throw std::runtime_error("fixture disappeared: " + path);
+        files[path] = {{"size", file.size}, {"sha256", digest}};
+    }
+    return files;
+}
+}
