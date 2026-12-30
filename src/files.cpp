@@ -105,7 +105,7 @@ File Root::open_file(const std::string &path) {
     if (rest.empty())
         return File{};
     Fd file;
-    while (!rest.empty()) {
+    for (;;) {
         rest.remove_prefix(1);
         auto sep = rest.find('/');
         auto name = decode(rest.substr(0, sep));
