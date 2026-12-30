@@ -1,0 +1,152 @@
+#include "report.hpp"
+#include <iomanip>
+#include <iostream>
+#include <set>
+
+namespace sd {
+namespace {
+std::string delta(Num d) {
+    return (d > 0 ? "+" : "") + std::to_string(d);
+}
+json::object metrics(const Metrics *before, const Metrics &after) {
+    json::object obj;
+    for (const auto &[name, n] : after) {
+        if (!before)
+            obj[name] = n;
+        else {
+            auto old = before->at(name);
+            obj[name] = {{"before", old}, {"after", n}, {"delta", n - old}};
+        }
+    }
+    return obj;
+}
+void table(const Metrics *before, const Metrics &after) {
+    auto &out = std::cout;
+    out << std::left << std::setw(14) << "metric" << std::right;
+    if (before)
+        out << std::setw(16) << "before" << std::setw(16) << "after" << std::setw(16) << "change"
+            << std::setw(11) << "percent";
+    else
+        out << std::setw(16) << "value";
+    out << "\n";
+    for (auto key : {"requests", "get", "head", "full", "partial", "errors", "interrupted", "bytes",
+                     "unique", "repeated", "connections", "peak", "elapsed_ns"}) {
+        auto n = after.at(key);
+        out << std::left << std::setw(14) << key << std::right;
+        if (before) {
+            auto old = before->at(key);
+            out << std::setw(16) << old << std::setw(16) << n << std::setw(16) << delta(n - old);
+            if (old)
+                out << std::setw(10) << std::fixed << std::setprecision(1)
+                    << 100.0 * double(n - old) / double(old) << "%";
+            else
+                out << std::setw(11) << (n ? "new" : "-");
+        } else
+            out << std::setw(16) << n;
+        out << "\n";
+    }
+}
+}
+int report(const Run *before, const Run &after, const Options &options) {
+    const bool checking = !options.limits.empty();
+    bool failed = false;
+    std::string error;
+    if (before && (before->exit || after.exit))
+        error = "workload failed";
+    else if (checking && (!before->totals.at("requests") || !after.totals.at("requests")))
+        error = "no requests recorded";
+    json::object result, files, checks;
+    auto old = before ? &before->totals : nullptr;
+    if (options.json) {
+        result["totals"] = metrics(old, after.totals);
+        result["exit"] = after.exit;
+        if (before)
+            result["baseline_exit"] = before->exit;
+    } else {
+        if (before)
+            std::cout << "baseline exit " << before->exit << "   ";
+        std::cout << "workload exit " << after.exit << "\n";
+        table(old, after.totals);
+    }
+    std::set<std::string> paths;
+    for (auto &[path, f] : after.files)
+        paths.insert(path);
+    if (before)
+        for (auto &[path, f] : before->files)
+            paths.insert(path);
+    const Profile empty;
+    for (auto &path : paths) {
+        bool a = before && before->files.contains(path), b = after.files.contains(path);
+        auto &left = a ? before->files.at(path) : empty;
+        auto &right = b ? after.files.at(path) : empty;
+        bool changed = a && b && (left.hash != right.hash || left.size != right.size);
+        std::string state = !before   ? "observed"
+                            : !a      ? "new"
+                            : !b      ? "removed"
+                            : changed ? "changed"
+                                      : "same";
+        if (checking && changed && !options.allow_changes && error.empty())
+            error = "fixture changed: " + path + " (use --allow-fixture-changes for layout tests)";
+        auto spans = differences(left.points, right.points);
+        if (options.json) {
+            json::array ranges;
+            ranges.reserve(spans.size());
+            for (auto s : spans)
+                ranges.emplace_back(json::object{
+                    {"start", s.start}, {"end", s.end}, {"before", s.before}, {"after", s.after}});
+            files[path] = {{"state", state},
+                           {"metrics", metrics(before ? &left.metrics : nullptr, right.metrics)},
+                           {"ranges", std::move(ranges)}};
+        } else {
+            std::cout << "\n" << (path.empty() ? "(rejected path)" : path) << "  " << state;
+            for (auto key : {"get", "head", "bytes", "unique", "repeated"}) {
+                auto n = right.metrics.at(key);
+                std::cout << "  " << key << " " << n;
+                if (before)
+                    std::cout << " (" << delta(n - left.metrics.at(key)) << ")";
+            }
+            std::cout << "\n";
+            size_t count = 0;
+            for (auto s : spans) {
+                if (!options.all && count == 8) {
+                    std::cout << "  ... " << spans.size() - count << " more (--all)\n";
+                    break;
+                }
+                std::cout << "  [" << s.start << ", " << s.end << ")  ";
+                if (before)
+                    std::cout << s.before << " -> ";
+                std::cout << s.after << " reads\n";
+                ++count;
+            }
+        }
+    }
+    if (error.empty()) {
+        for (auto &[metric, input] : options.limits) {
+            auto b = before->totals.at(metric), n = after.totals.at(metric);
+            bool pass = !parse_limit(input).exceeded(b, n);
+            failed |= !pass;
+            if (options.json)
+                checks[metric] = {{"max_increase", input}, {"passed", pass}};
+            else
+                std::cout << "\n"
+                          << (pass ? "PASS" : "FAIL") << "  " << metric << " " << delta(n - b)
+                          << "  max increase " << input << "\n";
+        }
+    } else
+        std::cerr << "seekdiff: " << error << "\n";
+    if (options.json) {
+        result["files"] = std::move(files);
+        if (!error.empty())
+            result["error"] = error;
+        if (checking)
+            result["checks"] = std::move(checks);
+        std::cout << json::serialize(result) << "\n";
+    }
+    std::cout.flush();
+    if (!std::cout)
+        throw std::runtime_error("cannot write report");
+    if (!error.empty())
+        return 2;
+    return failed ? 1 : 0;
+}
+}
