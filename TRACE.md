@@ -40,3 +40,76 @@ missing, the trace is unusable.
   the SHA-256 of each opened regular fixture, so the fixtures must not
   change during a run. Before you interpret offsets across runs, check that
   the content at the same path is the same.
+
+## Serving policy
+
+The server answers GET and HEAD over HTTP/1.0 and HTTP/1.1, and serves only
+regular files. Encoded separators, dot components and control characters are
+rejected. Each path component is pinned with directory descriptors and
+`openat` with `O_NOFOLLOW`.
+
+Names are case-sensitive in the trace even on a case-insensitive volume.
+Coverage is counted by path, so use consistent names and avoid hard links.
+
+Following [RFC
+9110](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2),
+preconditions run before Range. ETags derive from filesystem identity, size
+and modification/change timestamps. Last-Modified supports date conditions,
+but its one-second resolution is too coarse for strong If-Range validation,
+so only an exact strong tag enables If-Range. HEAD ignores Range.
+
+Unsatisfiable single byte ranges get 416 with `bytes */size`. Malformed,
+unknown-unit and multi-range requests fall back to full responses. Other
+methods get 405, request bodies are rejected, and expectations get 417. The
+server does not implement TLS, multipart responses, directory listing,
+redirects, authentication or cloud emulation.
+
+One Asio event loop owns the connections, counters and trace output. Each
+Beast session reads a header (16 KiB limit), then writes the response header
+separately from 64 KiB body chunks. Up to 128 sessions run concurrently, and
+further sockets are closed before dispatch. Header reads and each chunk
+write have 30-second timeouts. Local file reads and trace writes are
+synchronous, so a slow disk can delay every client. Keep traces on a
+filesystem with room for the run.
+
+Record launches a noninteractive workload in its own process group and
+forwards SIGINT and SIGTERM. If the child is still running two seconds
+later, it sends SIGKILL. When the direct child exits, sockets close and
+outstanding write callbacks finish their accounting, so if your command
+starts worker processes, have it wait for them. Standalone serve gives
+active responses two seconds to drain.
+
+Recording streams events to a temporary file. At the end seekdiff scans each
+observed file once, including sparse holes, and checks its metadata for
+changes. For large fixtures this extra I/O can take most of the total
+runtime. Nothing is published if a hash is interrupted or a file turns out
+to have changed.
+
+The loader validates the schema, IDs, timing, lengths and selected ranges.
+It sorts interval endpoints per path, sums coincident changes in depth and
+compares the two sorted streams. Selection counts are computed separately.
+This takes O(n log n) time and O(n) memory. If you process the JSON further,
+make sure your tools keep its integers exact. A report cannot tell whether
+two queries are equivalent, nor can it detect reader settings that produce
+identical HTTP traffic.
+
+## Scope and references
+
+[Arrow
+pre-buffering](https://arrow.apache.org/docs/python/generated/pyarrow.parquet.read_table.html)
+can coalesce reads, and DuckDB's [httpfs
+implementation](https://github.com/duckdb/duckdb-httpfs/blob/main/src/http/httpfs.cpp)
+handles probes, ranges and fallback reads. GETs and bytes have separate
+budgets because of reports like [row-group-dependent request
+counts](https://github.com/duckdb/duckdb-httpfs/issues/172) and [range probe
+failures](https://github.com/duckdb/duckdb-wasm/issues/2228). The examples
+run native readers on loopback and do not reproduce S3 or browser behavior.
+
+Other tools cover neighboring problems.
+[ParquetScope](https://pypi.org/project/parquetscope/) links HTTP reads to
+Parquet structure, [libCacheSim](https://github.com/cacheMon/libCacheSim)
+simulates cache policies, and
+[hyperfine](https://github.com/sharkdp/hyperfine) measures repeated command
+runtimes. seekdiff runs any reader you give it against local fixtures and
+checks its HTTP activity offline. It needs no file format parser and no
+timing threshold.
