@@ -184,7 +184,7 @@ function insight() {
     ["get", "GETs"],
     ["bytes", "Body bytes"],
     ["unique", "Unique coverage"],
-    ["repeated", "Repeated reads"],
+    ["repeated", "Repeated bytes"],
     ["head", "HEADs"],
     ["errors", "Errors"],
     ["interrupted", "Interruptions"],
@@ -224,7 +224,15 @@ $("units").onclick = () => {
 }
 const warnings = []
 runs.forEach(({ info, totals }, i) => {
-  if (info.delay || info.rate) warnings.push(tags[i]+" · Artificial delay "+info.delay+" ms · "+(info.rate?fmt(info.rate)+" KiB/s per connection":"unlimited rate")+".")
+  if (info.delay || info.rate)
+    warnings.push(
+      tags[i] +
+        " · Artificial delay " +
+        info.delay +
+        " ms · " +
+        (info.rate ? fmt(info.rate) + " KiB/s per connection" : "unlimited rate") +
+        ".",
+    )
   if (info.exit) warnings.push(tags[i] + " workload failed with exit " + info.exit + ".")
   if (!totals.requests) warnings.push(tags[i] + " run recorded no requests.")
 })
@@ -277,7 +285,7 @@ function mapFile(p) {
       .join(" → ") || "Size unknown"
   $("size").title = sizes.map((n) => (n < 0n ? "unknown" : fmt(n) + " bytes")).join(" → ")
   const state = fileState(p)
-  $("spatial").hidden=path===undefined
+  $("spatial").hidden = path === undefined
   $("changed").hidden = !pair || state === "Same"
   $("changed").textContent =
     state === "Changed"
@@ -298,6 +306,72 @@ function rectangle(a, b, y, h, color) {
   ctx.fillStyle = color
   ctx.fillRect(left + x, y, max(1, end - x), h)
 }
+const both = 1,
+  added = 2,
+  lost = 4,
+  deeper = 8,
+  shallower = 16
+let raster
+function project() {
+  const depth = lanes.map(() => new Float64Array(width))
+  const changes = new Uint8Array(width)
+  let peak = 1
+  const scale = BigInt(width),
+    span = hi - lo
+  const pixel = (p) => Number(((p - lo) * scale) / span)
+  const ceil = (p) => Number(((p - lo) * scale + span - 1n) / span)
+  for (let j = lowerEnd(spans, lo); j < spans.length && spans[j][0] < hi; j++) {
+    const [begin, end, a, b] = spans[j]
+    const first = begin <= lo ? 0 : pixel(begin)
+    const limit = end >= hi ? width : ceil(end)
+    peak = max(peak, max(a, b))
+    const mask = !a ? added : !b ? lost : both | (a < b ? deeper : a > b ? shallower : 0)
+    for (let x = first; x < limit; x++) {
+      changes[x] |= mask
+      depth[0][x] = max(depth[0][x], a)
+      if (pair) depth[1][x] = max(depth[1][x], b)
+    }
+  }
+  const boundaries = lanes.map(() => new Uint8Array(width + 1))
+  for (const e of fileEvents) {
+    if (e.method !== "GET" || !e.len || e.off >= hi) continue
+    const end = e.off + e.len
+    if (end <= lo) continue
+    if (e.off >= lo) boundaries[e.i][pixel(e.off)] = 1
+    if (end <= hi) boundaries[e.i][pixel(end)] = 1
+  }
+  return { depth, changes, peak, boundaries }
+}
+function paint(depth, delta) {
+  raster = project()
+  function stripe(x, y, h, color) {
+    ctx.fillStyle = color
+    ctx.fillRect(left + x, y, 1, h)
+  }
+  for (let x = 0; x < width; x++) {
+    for (let i = 0; i < runs.length; i++) {
+      const n = raster.depth[i][x],
+        row = lanes[i]
+      if (n) {
+        stripe(x, row.y, row.h, colors[i])
+        const h = max(2, Math.ceil((11 * Math.log2(n + 1)) / Math.log2(raster.peak + 1)))
+        stripe(x, depth.y + 11 + i * 13 - h, h, n > 1 ? "#7957bd" : colors[i])
+      }
+      if (raster.boundaries[i][x]) stripe(x, row.y, 7, "#172d49")
+    }
+    if (!delta) continue
+    const mask = raster.changes[x]
+    if (mask & both) stripe(x, delta.y + 5, 6, "#8296af")
+    if (mask & added) stripe(x, delta.y, 5, "#029887")
+    if (mask & lost) stripe(x, delta.y + 11, 5, "#d5732b")
+    if (mask & deeper) stripe(x, delta.y + 5, 3, "#7957bd")
+    if (mask & shallower) stripe(x, delta.y + 8, 3, "#7957bd")
+  }
+  for (const e of fileEvents) {
+    if (!e.ok && e.written) rectangle(e.off, e.limit, lanes[e.i].y + lanes[e.i].h - 5, 5, "#c53655")
+  }
+}
+
 function draw() {
   const dpr = window.devicePixelRatio || 1
   const w = Math.floor(canvas.getBoundingClientRect().width)
@@ -324,8 +398,11 @@ function draw() {
   lanes = tags.map((name) => track(name, 25))
   const delta = pair ? track("Coverage Δ", 16) : null
   const depth = track("Read depth", pair ? 24 : 14)
+  const sharedIndex = pair && runs[0].files.get(path)?.hash === runs[1].files.get(path)?.hash
   const meta = runs.map((r, i) =>
-    r.files.get(path)?.regions.length ? track((i ? "B" : "A") + " · Parquet", 14) : null,
+    r.files.get(path)?.regions.length && (!i || !sharedIndex)
+      ? track(sharedIndex ? "Parquet" : (i ? "B" : "A") + " · Parquet", 16)
+      : null,
   )
   canvas.style.height = y + "px"
   canvas.width = Math.round(w * dpr)
@@ -355,48 +432,7 @@ function draw() {
     ctx.fillText((relative ? "+" : "") + (hi - lo < 1048576n ? fmt(tick) : bytes(tick)), x, 11)
   }
   ctx.textAlign = "left"
-  const first = lowerEnd(spans, lo)
-  let peak = 1
-  for (let j = first; j < spans.length && spans[j][0] < hi; j++)
-    peak = max(peak, max(spans[j][2], spans[j][3]))
-  for (let pass = 0; pass < 2; pass++) {
-    for (let j = first; j < spans.length && spans[j][0] < hi; j++) {
-      const s = spans[j],
-        a = s[0],
-        b = s[1]
-      for (let i = 0; i < runs.length; i++) {
-        const n = s[i + 2],
-          row = lanes[i]
-        if (!n) continue
-        if (!pass) rectangle(a, b, row.y, row.h, colors[i])
-        if (n > 1 === !!pass) {
-          const h = max(2, Math.ceil((11 * Math.log2(n + 1)) / Math.log2(peak + 1)))
-          rectangle(a, b, depth.y + 11 + i * 13 - h, h, n > 1 ? "#7957bd" : colors[i])
-        }
-      }
-      if (delta) {
-        if (!pass && s[2] && s[3]) rectangle(a, b, delta.y, delta.h, "#8296af")
-        if (pass && !s[2]) rectangle(a, b, delta.y, delta.h / 2, "#029887")
-        if (pass && !s[3]) rectangle(a, b, delta.y + delta.h / 2, delta.h / 2, "#d5732b")
-        if (pass && s[2] && s[3] && s[2] !== s[3])
-          rectangle(a, b, delta.y + (s[2] > s[3] ? 10 : 0), 6, "#7957bd")
-      }
-    }
-  }
-  const edges = lanes.map(() => new Uint8Array(width + 1))
-  for (const e of fileEvents) {
-    if (!e.len || e.method !== "GET" || e.off >= hi || e.off + e.len <= lo) continue
-    const row = lanes[e.i]
-    for (const bound of [e.off, e.off + e.len]) {
-      if (bound < lo || bound > hi) continue
-      const x = Math.floor(px(bound))
-      if (edges[e.i][x]) continue
-      edges[e.i][x] = 1
-      ctx.fillStyle = "#172d49"
-      ctx.fillRect(left + x, row.y, 1, 7)
-    }
-    if (!e.ok) rectangle(e.off, e.limit, row.y + row.h - 5, 5, "#c53655")
-  }
+  paint(depth, delta)
   for (const [i, row] of meta.entries()) {
     if (!row) continue
     const regions = runs[i].files.get(path).regions
@@ -441,6 +477,7 @@ function overlay() {
     ? interval(...selection) + " · " + fmt(selection[1] - selection[0]) + " B"
     : "Drag to select · Shift-drag to pan · Scroll to zoom"
   $("clear").hidden = !selection
+  $("overlap").hidden = !selection
   $("fit").disabled = !selection && !selected?.written
   $("out").disabled = hi - lo >= size
   $("in").disabled = hi - lo <= 1n
@@ -504,7 +541,22 @@ function tooltip(e) {
   const low = offset(Math.floor(x)),
     high = offset(Math.floor(x) + 1)
   const text = ["Byte " + fmt(pos)]
-  if (high - low > 1n) text.push("Pixel " + interval(low, high))
+  if (high - low > 1n && raster) {
+    const col = min(Math.floor(x), width - 1)
+    const peak = raster.depth.map((row) => row[col] + "×").join(" / ")
+    text.push("Pixel peak " + peak)
+    if (pair) {
+      const changes = [
+        [added, "new"],
+        [lost, "removed"],
+        [deeper, "deeper"],
+        [shallower, "shallower"],
+      ]
+        .filter(([bit]) => raster.changes[col] & bit)
+        .map(([, name]) => name)
+      if (changes.length) text.push("In pixel · " + changes.join(", "))
+    }
+  }
   for (const [i, r] of runs.entries()) {
     const f = r.files.get(path)
     const n = s && s[0] <= pos ? s[i + 2] : 0
@@ -631,14 +683,21 @@ function filter() {
   const search = $("search").value.trim().toLowerCase(),
     kind = $("kind").value,
     run = $("run").value
+  const planned = $("overlap").value === "selected"
   const source = $("scope").value === "all" ? events : fileEvents
   visible = source.filter((e) => {
     if ((run !== "" && +run !== e.i) || !include(e, kind)) return false
-    if (
-      selection &&
-      (!e.written || e.f.path !== path || e.limit <= selection[0] || e.off >= selection[1])
-    )
-      return false
+    if (selection) {
+      const end = planned ? e.off + e.len : e.limit
+      if (
+        e.method !== "GET" ||
+        end === e.off ||
+        e.f.path !== path ||
+        end <= selection[0] ||
+        e.off >= selection[1]
+      )
+        return false
+    }
     if (!search) return true
     if (search.startsWith("c:")) return e.c.toString() === search.slice(2)
     return (e.f.path + " " + e.range + " " + e.status + " " + e.method)
@@ -845,7 +904,7 @@ function switchFile(p) {
   mapFile(p)
   filter()
 }
-for (const id of ["run", "kind", "search", "scope"])
+for (const id of ["run", "kind", "search", "scope", "overlap"])
   $(id).oninput = () => {
     if (id === "scope") selection = null
     filter()
