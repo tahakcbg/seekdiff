@@ -103,9 +103,9 @@ service spans, but has no way to identify the client's worker threads.
 ## Does the result hold on a larger file?
 
 The January 2024 yellow taxi file has 2,964,624 rows in three row groups and
-takes up 49,961,641 bytes. We ran the same projection three times per
-configuration, so the ranges below are observed minima and maxima. Every run
-issued one HEAD in addition to the GETs.
+takes up 49,961,641 bytes. We ran two sets of three trials per configuration
+on each yellow layout, so the ranges below are minima and maxima over all
+six. Every run issued one HEAD in addition to the GETs.
 
 | Schema | Seek bytes | GETs | Total body bytes | Body bytes in 206 responses |
 | --- | ---: | ---: | ---: | ---: |
@@ -138,15 +138,20 @@ returned 6,144 rows. Both columns of the comparison below use this file.
 
 | ClickHouse schema | Seek bytes | All rows, GETs / bytes | Zone 74, GETs / bytes |
 | --- | ---: | ---: | ---: |
-| Inferred | 4,194,304 | 24 to 25 / 10,646,134 to 13,808,962 | 5 / 3,858,298 to 5,741,366 |
-| Explicit | 4,194,304 | 23 / 7,853,354 | 3 / 1,065,518 |
+| Inferred | 4,194,304 | 24 to 25 / 10,646,134 to 13,808,962 | 5 / 3,793,594 to 5,741,366 |
+| Explicit | 4,194,304 | 22 to 23 / 7,853,354 to 9,237,249 | 3 / 1,065,518 |
 | Inferred | 8,192 | 61 / 7,693,192 to 10,236,796 | 8 / 3,858,298 to 5,956,750 |
 | Explicit | 8,192 | 59 / 4,900,412 | 6 / 1,065,518 |
 
 With the schema supplied and the default threshold, the filtered trace has
-one 696,928-byte tail and two ranges within group 1. In the unfiltered
-inferred case even the number of ranges varied, so check for interruptions
-before you use total bytes as a CI limit.
+one 696,928-byte tail and two ranges within group 1.
+
+One unfiltered run took 22 GETs instead of 23 with the same explicit schema,
+threshold and file. It combined two requests across [54160148, 55544043),
+which added 1,383,895 written bytes (+17.6%). All responses completed. We
+can see the gap in the trace, but not why the reader merged those ranges in
+just one trial. Repeat the baseline a few times before you set a tight CI
+budget.
 
 ## Green taxi row-group reads
 
@@ -286,7 +291,9 @@ uv pip install --python build/v23/bin/python pyarrow==23.0.1 numpy==2.3.5
 
 Each run under `runs/study` has a manifest with its reader, settings, trial,
 source, fixture identity, trace hash, serving policy, row count and totals.
-The boundaries and yellow cases need the ClickHouse environment.
+The boundaries and yellow cases need the ClickHouse environment. To collect
+six yellow trials in one directory, add `--repeat 6`. If you reuse a case
+and trial number, the new recording replaces the old one.
 
 ```sh
 cd runs/study
