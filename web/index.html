@@ -60,6 +60,7 @@
     <div class="line toolbar">
       <h2>Requests</h2><span id="count"></span>
       <div class="space"></div>
+      <label class="pair" title="Shift each waterfall to its first matching request. Start and end times stay relative to run start."><input type="checkbox" id="align"> Align starts</label>
       <select id="scope" aria-label="File filter"><option value="file">Mapped file</option><option value="all">All files</option></select>
       <select class="pair" id="run" aria-label="Run filter"><option value="">Both runs</option><option value="0">A · Baseline</option><option value="1">B · Candidate</option></select>
       <select id="kind" aria-label="Response filter"><option value="">All responses</option><option>GET</option><option>HEAD</option><option>Full</option><option>Partial</option><option>Repeated</option><option>Errors</option><option>Interrupted</option></select>

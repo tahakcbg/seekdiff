@@ -664,3 +664,16 @@ dialog::backdrop {
     height: auto;
   }
 }
+.toolbar label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  white-space: nowrap;
+  color: var(--muted);
+}
+#align {
+  height: 14px;
+  width: 14px;
+  accent-color: var(--a);
+}
