@@ -66,6 +66,10 @@ def exercise(browser, binary, base):
     assert page.is_visible("#focus")
     page.keyboard.press("Escape")
     page.click("#reset")
+    page.check("#align")
+    page.click("#files")
+    assert "Changed" in page.inner_text("#content")
+    page.click("#close")
     show(sample, sample)
     assert "match" in page.inner_text("#insight")
     for w, h in [(1280, 800), (1440, 900), (1920, 1080)]:

@@ -1,4 +1,5 @@
 import json
+import random
 from pathlib import Path
 import subprocess
 import sys
@@ -50,6 +51,41 @@ class Report(unittest.TestCase):
         self.assertEqual(run["info"]["totals"]["bytes"], "4")
         result = self.report(self.source, self.source, "--output", self.out)
         self.assertEqual(result["coverage"][0][1][2:], [1, 1])
+
+    def test_timing_and_depth(self):
+        rng = random.Random(641)
+        events = []
+        hits = [0] * 512
+        active = [0] * 200
+        for i in range(500):
+            start = i // 4
+            end = start + rng.randrange(50)
+            off = rng.randrange(512)
+            limit = rng.randrange(off+1, 513)
+            written = rng.randrange(limit-off+1)
+            for t in range(start, end):
+                active[t] += 1
+            for x in range(off, off+written):
+                hits[x] += 1
+            events.append(dict(request=i+1, connection=i+1, start_ns=start, end_ns=end,
+                               path="/a", method="GET", status=206, offset=off,
+                               range=f"bytes={off}-{limit-1}", length=limit-off, written=written,
+                               complete=written == limit-off))
+        footer = dict(end=True, requests=len(events), elapsed_ns=200, exit=0,
+                      files={"/a": dict(size=512, sha256=self.hash)})
+        self.rows = [self.rows[0], *sorted(events, key=lambda e: e["end_ns"]), footer]
+        self.save()
+        report = self.report(self.source, self.source, "-o", self.out)
+        m = report["runs"][0]["info"]["totals"]
+        self.assertEqual(int(m["peak"]), max(active))
+        self.assertEqual(int(m["bytes"]), sum(hits))
+        self.assertEqual(int(m["unique"]), sum(bool(n) for n in hits))
+        observed = [0] * 512
+        for first, last, left, right in report["coverage"][0][1:]:
+            self.assertEqual(left, right)
+            for pos in range(int(first), int(last)):
+                observed[pos] = left
+        self.assertEqual(hits, observed)
 
     def test_metadata(self):
         index = self.base / "map.json"
