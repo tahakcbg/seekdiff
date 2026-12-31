@@ -49,6 +49,12 @@ def exercise(browser, binary, base):
     assert "exit 12" in page.inner_text("#warning")
     assert "differ" in page.inner_text("#changed")
     assert not page.locator("img").count()
+    assert page.is_checked("#align")
+    assert not page.is_checked("#showDelta")
+    assert not page.locator(".delta").first.is_visible()
+    page.check("#showDelta")
+    frame(page)
+    assert page.locator(".delta").first.is_visible()
     page.select_option("#kind", label="Interrupted")
     assert "9 B" in page.inner_text("#detail")
     assert "throw 1" in page.inner_text("#detail")
@@ -59,10 +65,13 @@ def exercise(browser, binary, base):
     page.click("#reset")
     page.click("#window")
     page.fill('[aria-label="Inclusive start"]', "0")
-    page.fill('[aria-label="Exclusive end"]', "25")
+    page.fill('[aria-label="Exclusive end"]', "1,00")
+    page.get_by_text("Select and zoom").click()
+    assert page.is_visible("#dialog")
+    page.fill('[aria-label="Exclusive end"]', "1,025")
     page.get_by_text("Select and zoom").click()
     frame(page)
-    assert page.inner_text("#window") == "[0, 25)"
+    assert page.inner_text("#window") == "[0, 1,025)"
     assert page.is_visible("#focus")
     page.keyboard.press("Escape")
     page.click("#reset")
@@ -70,6 +79,35 @@ def exercise(browser, binary, base):
     page.click("#files")
     assert "Changed" in page.inner_text("#content")
     page.click("#close")
+    show(sample, failed)
+    for width, height in [(1280, 800), (1440, 900), (1920, 1080)]:
+        page.set_viewport_size(dict(width=width, height=height))
+        frame(page)
+        assert page.evaluate("""() => {
+          const table = document.querySelector("#metrics")
+          const labels = [...table.querySelectorAll("small")].filter(x => x.textContent)
+          return table.scrollWidth <= table.parentElement.clientWidth + 1 &&
+            labels.length >= 3 && labels.every(x => x.offsetWidth && x.getBoundingClientRect().right <= innerWidth)
+        }""")
+    data[1].update(method="HEAD", status=200, written=0, complete=True, range="",
+                   length=info["size"], end_ns=data[1]["start_ns"])
+    failed.write_text("".join(json.dumps(row)+"\n" for row in data))
+    show(failed)
+    assert "None (HEAD)" in page.inner_text("#detail")
+    assert "0 ns" in page.inner_text("#columns")
+    assert page.is_visible(".instant")
+    data[1].update(method="GET", length=100, written=100)
+    info["size"] = 100
+    meta.write_text(json.dumps(dict(parquet=1, **info, regions=[[0, 100, "Shared chunk"]])))
+    failed.write_text("".join(json.dumps(row)+"\n" for row in data))
+    show(failed, failed, "--parquet", meta)
+    page.locator("#map").hover(position={"x": 240, "y": 40})
+    assert page.inner_text("#tip").count("Shared chunk") == 1
+    assert page.evaluate("""() => {
+      const c = document.querySelector("#map")
+      const rgb = c.getContext("2d").getImageData(c.width - 4, 27, 1, 1).data
+      return rgb[0] === 23 && rgb[1] === 45 && rgb[2] === 73
+    }""")
     show(sample, sample)
     assert "match" in page.inner_text("#insight")
     for w, h in [(1280, 800), (1440, 900), (1920, 1080)]:
@@ -86,6 +124,16 @@ def exercise(browser, binary, base):
         assert page.locator(".row").count() < 50
         assert page.locator(".row[aria-selected=true]").get_attribute("data-run") == "1"
         page.keyboard.press("ArrowUp")
+        before_sort = page.inner_text("#detail")
+        page.uncheck("#align")
+        frame(page)
+        assert before_sort == page.inner_text("#detail")
+        page.click("#columns button:nth-child(5)")
+        frame(page)
+        assert before_sort == page.inner_text("#detail")
+        assert page.locator(".row[aria-selected=true]").count() == 1
+        page.check("#align")
+        page.focus("#list")
         page.keyboard.press("Enter")
         frame(page)
         assert page.is_visible("#focus")
@@ -139,10 +187,14 @@ def exercise(browser, binary, base):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
-    parser.add_argument("--channel", default="chrome")
+    parser.add_argument("--channel", default="chrome",
+                        choices=["chrome", "chromium", "firefox", "webkit"])
     args = parser.parse_args()
     with sync_playwright() as p, TemporaryDirectory() as tmp:
-        browser = p.chromium.launch(channel=args.channel)
+        if args.channel == "chrome":
+            browser = p.chromium.launch(channel="chrome")
+        else:
+            browser = getattr(p, args.channel).launch()
         exercise(browser, args.binary, Path(tmp))
         print("passed", browser.version)
         browser.close()

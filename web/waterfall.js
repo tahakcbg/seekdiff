@@ -18,7 +18,7 @@ function headings() {
     b.onclick = () => {
       asc = key === sortKey ? !asc : key !== "written" && key !== "duration"
       sortKey = key
-      filter()
+      filter(true)
     }
     if (key === "end") {
       b.title = $("align").checked
@@ -46,7 +46,9 @@ function include(e, kind) {
   }
   return !kind || e.method === kind
 }
-function filter() {
+function filter(preserve = false) {
+  const list = $("list")
+  const anchor = preserve && selected ? visible.indexOf(selected) * height - list.scrollTop : 0
   const search = $("search").value.trim().toLowerCase(),
     kind = $("kind").value,
     run = $("run").value
@@ -84,12 +86,17 @@ function filter() {
   }
   const earliest = first.filter((t) => t !== null).reduce(min, last.reduce(max, 0n))
   origins = first.map((t) => ($("align").checked ? (t ?? 0n) : earliest))
-  timeSpan = last.reduce((length, end, i) => max(length, end - origins[i]), 1n)
+  timeSpan = last.reduce((length, end, i) => max(length, end - origins[i]), 0n)
   $("count").textContent = fmt(visible.length) + " of " + fmt(events.length)
   $("rows").style.height = visible.length * height + "px"
-  $("list").scrollTop = 0
-  if (visible.length && visible[0].f.path !== path) mapFile(visible[0].f.path)
-  selected = visible[0] || null
+  const index = preserve && selected ? visible.indexOf(selected) : -1
+  if (index < 0) {
+    list.scrollTop = 0
+    if (visible.length && visible[0].f.path !== path) mapFile(visible[0].f.path)
+    selected = visible[0] || null
+  } else if (anchor >= 0 && anchor < list.clientHeight) {
+    list.scrollTop = index * height - anchor
+  }
   headings()
   renderRows()
   detail()
@@ -154,9 +161,11 @@ function renderRows() {
       bar.append(line)
     }
     const mark = node("i", undefined, e.i ? "b" : "a")
-    const x = ((e.t - origins[e.i]) * 100000n) / timeSpan
+    if (!e.duration) mark.classList.add("instant")
+    const scale = timeSpan || 1n
+    const x = ((e.t - origins[e.i]) * 100000n) / scale
     mark.style.left = "min(" + Number(x) / 1000 + "%, calc(100% - 2px))"
-    mark.style.width = Number((e.duration * 100000n) / timeSpan) / 1000 + "%"
+    mark.style.width = Number((e.duration * 100000n) / scale) / 1000 + "%"
     if (!e.ok) mark.style.background = "#c53655"
     bar.title = interval(e.t, e.end) + " ns · " + fmt(e.duration) + " ns"
     bar.append(mark)
@@ -199,9 +208,11 @@ function detail() {
     node("h3", "File offsets"),
     definitions([
       ["Requested", e.range || "No Range"],
-      ["Selected", e.len ? interval(e.off, e.off + e.len) : "—"],
+      e.method === "HEAD"
+        ? ["Representation", e.status === 200 ? fmt(e.len) + " B" : "—"]
+        : ["Selected", e.len ? interval(e.off, e.off + e.len) : "—"],
       ["Written", e.written ? interval(e.off, e.limit) : "—"],
-      ["Body", fmt(e.written) + " B"],
+      ["Body", e.method === "HEAD" ? "None (HEAD)" : fmt(e.written) + " B"],
     ]),
   )
   if (e.written) {

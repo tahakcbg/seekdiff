@@ -6,8 +6,13 @@ function switchFile(p) {
 for (const id of ["run", "kind", "search", "scope", "overlap", "align"])
   $(id).oninput = () => {
     if (id === "scope") selection = null
-    filter()
+    filter(id === "align")
   }
+function parseOffset(value) {
+  const s = value.trim()
+  if (!/^(?:[0-9]{1,19}|[1-9][0-9]{0,2}(?:,[0-9]{3}){1,6})$/.test(s)) return null
+  return BigInt(s.replaceAll(",", ""))
+}
 $("window").onclick = () => {
   const content = dialog("Select byte interval")
   const a = node("input"),
@@ -20,15 +25,13 @@ $("window").onclick = () => {
   const message = node("p", "Start inclusive, end exclusive. File size " + fmt(size) + " bytes.")
   content.append(message, a, b, apply)
   apply.onclick = () => {
-    if (
-      ![a, b].every((input) => /^\d{1,19}$/.test(input.value)) ||
-      BigInt(a.value) >= BigInt(b.value) ||
-      BigInt(b.value) > size
-    ) {
+    const start = parseOffset(a.value)
+    const end = parseOffset(b.value)
+    if (start === null || end === null || start >= end || end > size) {
       message.textContent = "Enter integer offsets with 0 ≤ start < end ≤ " + fmt(size)
       return
     }
-    selection = [BigInt(a.value), BigInt(b.value)]
+    selection = [start, end]
     $("scope").value = "file"
     view(...selection)
     filter()
@@ -86,7 +89,13 @@ $("help").onclick = () => {
     ]),
     node(
       "p",
-      "Map intervals exclude the right endpoint. Coverage Δ shows new bytes above shared bytes and removed bytes below. Purple above or below center shows greater depth in B or A respectively. Tiny regions occupy at least one pixel. Zoom for exact boundaries. Request filters affect only the list.",
+      "Map intervals exclude the right endpoint. Depth shows peak writes per pixel on a log scale. Purple marks repeated writes. Zoom for exact boundaries. Filters affect only the request list.",
+    ),
+    node(
+      "p",
+      pair
+        ? "In the delta track, new bytes appear above shared bytes and removed bytes below. Purple above the center means B wrote more times. Purple below means A wrote more times."
+        : "Select a request to highlight the bytes the server wrote.",
     ),
   )
 }

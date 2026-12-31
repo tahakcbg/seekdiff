@@ -37,17 +37,21 @@
         <button id="reset">Reset</button>
       </div>
     </div>
-    <div id="changed" hidden></div>
+    <div id="changed" hidden>
+      <span id="reason"></span>
+      <label id="optIn"><input type="checkbox" id="showDelta"> Compare physical offsets</label>
+    </div>
     <div id="graph">
       <canvas id="map" tabindex="0" aria-label="File coverage. Drag to filter, shift-drag to pan, scroll to zoom."></canvas>
       <div id="focus" hidden></div><div id="cursor" hidden></div><div id="box" hidden></div>
     </div>
     <div class="line key">
       <span><i class="none"></i>Unread</span>
-      <span class="pair"><i class="both"></i>Both</span>
-      <span class="pair"><i class="added"></i>New</span>
-      <span class="pair"><i class="lost"></i>Removed</span>
-      <span><i class="repeat"></i>Repeated</span>
+      <span class="delta"><i class="both"></i>Both</span>
+      <span class="delta"><i class="added"></i>New</span>
+      <span class="delta"><i class="lost"></i>Removed</span>
+      <span title="Height shows peak writes per pixel on a log scale. Purple means more than one write."><i class="repeat"></i>Repeated</span>
+      <span class="delta" title="Purple in the shared band marks the run with more writes at that offset.">Δ depth ↑ B · ↓ A</span>
       <span><i class="stopped"></i>Interrupted</span>
       <span><i class="edge"></i>GET boundary</span>
       <span class="space"></span>
@@ -60,7 +64,7 @@
     <div class="line toolbar">
       <h2>Requests</h2><span id="count"></span>
       <div class="space"></div>
-      <label class="pair" title="Shift each waterfall to its first matching request. Start and end times stay relative to run start."><input type="checkbox" id="align"> Align starts</label>
+      <label class="pair" title="Align the first matching request of each run. Start and end times stay relative to run start."><input type="checkbox" id="align" checked> Align starts</label>
       <select id="scope" aria-label="File filter"><option value="file">Mapped file</option><option value="all">All files</option></select>
       <select class="pair" id="run" aria-label="Run filter"><option value="">Both runs</option><option value="0">A · Baseline</option><option value="1">B · Candidate</option></select>
       <select id="kind" aria-label="Response filter"><option value="">All responses</option><option>GET</option><option>HEAD</option><option>Full</option><option>Partial</option><option>Repeated</option><option>Errors</option><option>Interrupted</option></select>

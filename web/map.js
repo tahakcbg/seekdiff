@@ -4,7 +4,7 @@ const left = 105
 let width = 1,
   tracks = [],
   drag = null
-let mapCache, lanes
+let mapCache, lanes, showDelta
 const px = (value, from = lo, to = hi) =>
   Number(((value - from) * BigInt(width * 1024)) / (to - from)) / 1024
 const offset = (x) =>
@@ -34,7 +34,10 @@ function mapFile(p) {
   const state = fileState(p)
   $("spatial").hidden = path === undefined
   $("changed").hidden = !pair || state === "Same"
-  $("changed").textContent =
+  $("optIn").hidden = !["Changed", "Unverified"].includes(state)
+  $("showDelta").checked = false
+  updateDelta()
+  $("reason").textContent =
     state === "Changed"
       ? "Fixture contents differ. Matching offsets may represent different logical data."
       : state === "Unverified"
@@ -45,6 +48,16 @@ function mapFile(p) {
   lo = 0n
   hi = max(size, 1n)
   selection = selected = null
+}
+function updateDelta() {
+  showDelta = pair && ($("optIn").hidden || $("showDelta").checked)
+  for (const legend of document.querySelectorAll(".delta")) legend.hidden = !showDelta
+  mapCache = null
+}
+$("showDelta").onchange = () => {
+  updateDelta()
+  hideTip()
+  redraw()
 }
 function rectangle(a, b, y, h, color) {
   if (a >= b || b <= lo || a >= hi) return
@@ -79,13 +92,13 @@ function project() {
       if (pair) depth[1][x] = max(depth[1][x], b)
     }
   }
-  const boundaries = lanes.map(() => new Uint8Array(width + 1))
+  const boundaries = lanes.map(() => new Uint8Array(width))
   for (const e of fileEvents) {
     if (e.method !== "GET" || !e.len || e.off >= hi) continue
     const end = e.off + e.len
     if (end <= lo) continue
     if (e.off >= lo) boundaries[e.i][pixel(e.off)] = 1
-    if (end <= hi) boundaries[e.i][pixel(end)] = 1
+    if (end <= hi) boundaries[e.i][min(width - 1, pixel(end))] = 1
   }
   return { depth, changes, peak, boundaries }
 }
@@ -143,12 +156,12 @@ function draw() {
     return tracks.at(-1)
   }
   lanes = tags.map((name) => track(name, 25))
-  const delta = pair ? track("Coverage Δ", 16) : null
+  const delta = showDelta ? track(fileState(path) === "Same" ? "Coverage Δ" : "Offset Δ", 16) : null
   const depth = track("Read depth", pair ? 24 : 14)
-  const sharedIndex = pair && runs[0].files.get(path)?.hash === runs[1].files.get(path)?.hash
+  const sharedIndex = fileState(path) === "Same"
   const meta = runs.map((r, i) =>
     r.files.get(path)?.regions.length && (!i || !sharedIndex)
-      ? track(sharedIndex ? "Parquet" : (i ? "B" : "A") + " · Parquet", 16)
+      ? track(!pair || sharedIndex ? "Parquet" : (i ? "B" : "A") + " · Parquet", 16)
       : null,
   )
   canvas.style.height = y + "px"
@@ -160,6 +173,12 @@ function draw() {
   for (const row of tracks) {
     ctx.fillStyle = "#35455c"
     ctx.fillText(row.name, 0, row.y + row.h / 2)
+    if (row === depth && pair) {
+      ctx.fillStyle = colors[0]
+      ctx.fillText("A", left - 17, row.y + 6)
+      ctx.fillStyle = colors[1]
+      ctx.fillText("B", left - 17, row.y + 19)
+    }
     ctx.fillStyle = "#edf1f6"
     ctx.fillRect(left, row.y, width, row.h)
   }
@@ -294,7 +313,7 @@ function tooltip(e) {
   if (high - low > 1n && raster) {
     const peak = raster.depth.map((row) => row[col] + "×").join(" / ")
     text.push("Pixel peak " + peak)
-    if (pair) {
+    if (showDelta) {
       const changes = [
         [added, "new"],
         [lost, "removed"],
@@ -306,12 +325,19 @@ function tooltip(e) {
       if (changes.length) text.push("In pixel · " + changes.join(", "))
     }
   }
+  const shared = fileState(path) === "Same"
   for (const [i, r] of runs.entries()) {
     const f = r.files.get(path)
     const n = s && s[0] <= pos ? s[i + 2] : 0
-    const label = !f ? "absent" : f.size < 0n ? "unknown size" : pos >= f.size ? "outside file" : n + "× written"
+    const label = !f
+      ? "absent"
+      : f.size < 0n
+        ? "unknown size"
+        : pos >= f.size
+          ? "outside file"
+          : n + "× written"
     text.push(tags[i] + "  " + label)
-    if (f?.regions.length) {
+    if (f?.regions.length && (!shared || i === 1)) {
       const region = f.regions[lowerEnd(f.regions, pos)]
       if (region && region[0] <= pos) text.push(region[2] + " " + interval(region[0], region[1]))
     }
