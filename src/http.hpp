@@ -9,6 +9,17 @@ namespace http = boost::beast::http;
 using Num = std::int64_t;
 using Request = http::request<http::empty_body>;
 
+struct Pacing {
+    Num delay_ms = 0, rate_kib = 0;
+    bool operator==(const Pacing &) const = default;
+    bool enabled() const {
+        return delay_ms || rate_kib;
+    }
+    bool valid() const {
+        return delay_ms >= 0 && delay_ms <= 60000 && rate_kib >= 0 && rate_kib <= 1048576;
+    }
+};
+
 struct Selection {
     int status;
     Num offset = 0, length = 0;

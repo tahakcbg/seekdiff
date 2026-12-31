@@ -11,7 +11,7 @@ using namespace std::literals;
 constexpr auto help = R"(seekdiff 0.1.0-rc1
 Usage:
   seekdiff serve ROOT
-  seekdiff record --root DIR --output TRACE -- COMMAND [ARG...]
+  seekdiff record --root DIR --output TRACE [--delay-ms N] [--rate-kib N] -- COMMAND [ARG...]
 
   seekdiff report [BEFORE] TRACE -o FILE.html [--parquet INDEX.json]...
   seekdiff inspect TRACE [--all] [--json]
@@ -64,13 +64,24 @@ int execute(int argc, char **argv) {
         return 0;
     }
     if (cmd == "record") {
+        sd::Pacing pacing;
+        auto positive = [&]() {
+            auto v = sd::parse_limit(value());
+            if (v.percent || !v.value)
+                throw std::runtime_error("pacing requires a positive integer");
+            return v.value;
+        };
         const char *root = nullptr;
         const char *out = nullptr;
         for (; i < argc; ++i) {
             std::string_view opt = argv[i];
             if (opt == "--")
                 break;
-            if (opt == "--root" && !root)
+            if (opt == "--delay-ms" && !pacing.delay_ms)
+                pacing.delay_ms = positive();
+            else if (opt == "--rate-kib" && !pacing.rate_kib)
+                pacing.rate_kib = positive();
+            else if (opt == "--root" && !root)
                 root = value();
             else if (opt == "--output" && !out)
                 out = value();
@@ -79,7 +90,9 @@ int execute(int argc, char **argv) {
         }
         if (!root || !out || i + 1 >= argc)
             throw std::runtime_error("expected record --root DIR --output TRACE -- COMMAND");
-        return sd::run(root, out, argv + i + 1);
+        if (!pacing.valid())
+            throw std::runtime_error("maximum delay 60000 ms, maximum rate 1048576 KiB/s");
+        return sd::run(root, out, argv + i + 1, pacing);
     }
     if (cmd == "inspect" || cmd == "compare" || cmd == "check") {
         sd::Options options;

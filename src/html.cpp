@@ -102,6 +102,8 @@ void html(const std::vector<std::string> &paths, const std::vector<std::string> 
         out.append("],\"info\":");
         embed(out, json::object{{"name", std::filesystem::path(path).filename().string()},
                                 {"exit", run.exit},
+                                {"delay", run.pacing.delay_ms},
+                                {"rate", run.pacing.rate_kib},
                                 {"totals", metrics(run.totals)},
                                 {"files", std::move(files)}});
         out.append("}");

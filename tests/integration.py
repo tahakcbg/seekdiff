@@ -258,6 +258,23 @@ class Integration(unittest.TestCase):
             {"start": 0, "end": 6, "before": 1, "after": 0},
             {"start": 3, "end": 6, "before": 0, "after": 1}])
 
+    def test_pacing(self):
+        baseline = self.record("before")
+        command("record", "--delay-ms", "20", "--rate-kib", "1", *self.record_args("paced")[2:])
+        paced = self.base / "paced"
+        header, head, get, footer = map(json.loads, paced.read_text().splitlines())
+        self.assertEqual(header["delay_ms"], 20)
+        self.assertEqual(header["rate_kib"], 1)
+        self.assertGreaterEqual(head["end_ns"] - head["start_ns"], 19_000_000)
+        self.assertGreaterEqual(get["end_ns"] - get["start_ns"], 25_000_000)
+        self.assertTrue(json.loads(command("compare", baseline, paced, "--json"))["serving_mismatch"])
+        command("check", "--baseline", baseline, paced, "--max-get-increase", "0", expected=2)
+        command("check", "--baseline", paced, paced, "--max-get-increase", "0")
+        command("record", "--delay-ms", "60001", *self.record_args("paced")[2:], expected=2)
+        command("record", "--delay-ms", "5", *self.record_args("parallel")[2:])
+        totals = json.loads(command("inspect", self.base / "parallel", "--json"))["totals"]
+        self.assertGreater(totals["peak"], 1)
+
     def test_invalid(self):
         a = self.record("before")
         for args in [[], ["serve", self.root / "missing"], ["record", "--root", self.root],

@@ -103,17 +103,44 @@ int report(const Run *before, const Run &after, const Options &options) {
         error = "workload failed";
     else if (checking && (!before->totals.at("requests") || !after.totals.at("requests")))
         error = "no requests recorded";
+    const bool mismatch = before && before->pacing != after.pacing;
+    if (mismatch && error.empty()) {
+        if (checking)
+            error = "serving configurations differ";
+        else
+            std::cerr << "seekdiff: serving configurations differ\n";
+    }
     json::object result, files, checks;
     auto old = before ? &before->totals : nullptr;
     if (options.json) {
         result["totals"] = metrics(old, after.totals);
         result["exit"] = after.exit;
+        if (mismatch)
+            result["serving_mismatch"] = true;
+        if (after.pacing.enabled() || mismatch) {
+            auto config = [](Pacing p) {
+                return json::object{{"delay_ms", p.delay_ms}, {"rate_kib", p.rate_kib}};
+            };
+            result["pacing"] = config(after.pacing);
+            if (before)
+                result["baseline_pacing"] = config(before->pacing);
+        }
         if (before)
             result["baseline_exit"] = before->exit;
     } else {
         if (before)
             std::cout << "baseline exit " << before->exit << "   ";
         std::cout << "workload exit " << after.exit << "\n";
+        if (after.pacing.enabled() || mismatch) {
+            auto print = [](Pacing p) {
+                std::cout << "delay " << p.delay_ms << " ms, rate "
+                          << (p.rate_kib ? std::to_string(p.rate_kib) + " KiB/s" : "unlimited")
+                          << " per connection\n";
+            };
+            if (before)
+                print(before->pacing);
+            print(after.pacing);
+        }
         table(old, after.totals);
     }
     std::set<std::string> paths;

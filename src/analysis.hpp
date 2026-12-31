@@ -31,6 +31,7 @@ struct Profile {
     std::optional<Num> full_size;
 };
 struct Run {
+    Pacing pacing;
     Metrics totals;
     std::map<std::string, Profile> files;
     Num exit = 0;

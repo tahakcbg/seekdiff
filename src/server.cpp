@@ -136,11 +136,17 @@ http::response<http::empty_body> header(const Reply &p, const Request &r) {
 
 struct Client {
     beast::tcp_stream stream;
+    net::steady_timer timer{stream.get_executor()};
+    void close() {
+        timer.cancel();
+        stream.close();
+    }
     bool active = false;
     explicit Client(tcp::socket socket) : stream(std::move(socket)) {}
 };
 
 struct Server {
+    Pacing pacing;
     Root root;
     Output trace;
     net::io_context io{1};
@@ -153,7 +159,8 @@ struct Server {
     Num requests = 0;
     int result = 0, interrupted = 0;
 
-    Server(const char *path, const char *output) : root(path, output), trace(output) {}
+    Server(const char *path, const char *output, Pacing config)
+        : pacing(config), root(path, output), trace(output) {}
     Num now() const {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
     }
@@ -189,13 +196,29 @@ struct Server {
             auto reply = prepare(root, req);
             auto res = header(reply, req);
             http::response_serializer<http::empty_body> sr{res};
-            stream.expires_after(30s);
-            co_await http::async_write_header(stream, sr, token);
+            if (pacing.delay_ms) {
+                client.timer.expires_after(std::chrono::milliseconds(pacing.delay_ms));
+                co_await client.timer.async_wait(token);
+            }
+            if (!ec) {
+                stream.expires_after(30s);
+                co_await http::async_write_header(stream, sr, token);
+            }
             auto [status, offset, length] = reply.selection;
             Num written = 0;
             auto body = reply.method == "GET" ? length : 0;
             while (!ec && written < body) {
-                auto count = static_cast<size_t>(std::min<Num>(body - written, data.size()));
+                auto chunk = std::min<Num>(body - written, data.size());
+                if (pacing.rate_kib) {
+                    auto rate = pacing.rate_kib * 1024;
+                    chunk = std::min(chunk, rate);
+                    auto ns = (chunk * 1000000000 + rate - 1) / rate;
+                    client.timer.expires_after(std::chrono::nanoseconds(ns));
+                    co_await client.timer.async_wait(token);
+                    if (ec)
+                        break;
+                }
+                auto count = static_cast<size_t>(chunk);
                 auto n = read_at(reply.file.fd.value, data.data(), count, offset + written);
                 if (n <= 0)
                     throw std::runtime_error("cannot read fixture: " + reply.path);
@@ -255,14 +278,14 @@ struct Server {
         signals.cancel();
         for (auto &[id, client] : clients) {
             if (trace || !client.active)
-                client.stream.close();
+                client.close();
         }
         if (!trace && !clients.empty()) {
             deadline.expires_after(2s);
             deadline.async_wait([this](beast::error_code ec) {
                 if (!ec)
                     for (auto &[id, client] : clients)
-                        client.stream.close();
+                        client.close();
             });
         }
     }
@@ -293,13 +316,19 @@ struct Server {
 };
 }
 
-int run(const char *path, const char *output, char **command) {
+int run(const char *path, const char *output, char **command, Pacing pacing) {
     signal(SIGPIPE, SIG_IGN);
-    Server server(path, output);
+    Server server(path, output, pacing);
     auto url = "http://127.0.0.1:" + std::to_string(server.listener.local_endpoint().port());
     server.watch();
     if (output) {
-        server.trace.write({{"seekdiff", 1}, {"policy", "single-range-v1"}});
+        if (pacing.enabled())
+            server.trace.write({{"seekdiff", 1},
+                                {"policy", "paced-single-range-v1"},
+                                {"delay_ms", pacing.delay_ms},
+                                {"rate_kib", pacing.rate_kib}});
+        else
+            server.trace.write({{"seekdiff", 1}, {"policy", "single-range-v1"}});
         if (fcntl(server.listener.native_handle(), F_SETFD, FD_CLOEXEC) < 0)
             check(errno, "listener");
         server.child.start(command, url);

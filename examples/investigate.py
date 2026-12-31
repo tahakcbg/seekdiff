@@ -123,10 +123,14 @@ def workload(engine, layout, query, setting):
     print(json.dumps(dict(reader=engine, version=version, settings=settings, rows=len(result))))
 
 
-def capture(args, python, engine, layout, query, setting, trial):
+def capture(args, python, engine, layout, query, setting, trial, rate=None):
     name = f"{layout}-{query}-{engine}-{setting}-{trial}"
+    pacing = []
+    if rate:
+        name += f"-{rate}k"
+        pacing = ["--delay-ms", "2", "--rate-kib", str(rate)]
     trace = RUNS / (name + ".jsonl")
-    command = [args.binary, "record", "--root", fixture(layout).parent, "--output", trace,
+    command = [args.binary, "record", *pacing, "--root", fixture(layout).parent, "--output", trace,
                "--", python, __file__, "child", engine, layout, query, setting.split("_")[0]]
     child = subprocess.check_output(command, timeout=60)
     info = json.loads(child)
@@ -135,29 +139,37 @@ def capture(args, python, engine, layout, query, setting, trial):
     if totals["errors"] or not totals["get"]:
         raise ValueError(f"unexpected responses in {trace}")
     with trace.open() as f:
-        footer = json.loads(list(f)[-1])
+        header = json.loads(next(f))
+        events = list(map(json.loads, f))
+        footer = events.pop()
+    span_ms = (max(e["end_ns"] for e in events) - min(e["start_ns"] for e in events)) / 1e6
     key = layout + ".index.json"
     (RUNS / key).write_text(json.dumps(index(fixture(layout))))
     info.update(workload=query, layout=layout, repetition=trial, columns=PROJECTIONS[query],
                 source="generated" if query == "gap" else SOURCE, fixture=footer["files"],
-                serving="single-range-v1", trace=trace.name, trace_sha256=hashlib.sha256(trace.read_bytes()).hexdigest(),
+                serving=header, request_window_ms=span_ms, trace=trace.name, trace_sha256=hashlib.sha256(trace.read_bytes()).hexdigest(),
                 totals=totals, writer=pa.__version__)
     trace.with_suffix(".manifest.json").write_text(json.dumps(info, indent=2)+"\n")
-    print(name, info["version"], info["rows"], *(totals[k] for k in
+    print(name, info["version"], info["rows"], round(span_ms, 2), *(totals[k] for k in
           ["get", "head", "bytes", "unique", "repeated", "interrupted"]), flush=True)
 
 
 def study():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
-    parser.add_argument("case", choices=["readers", "threshold", "versions"])
+    parser.add_argument("case", choices=["readers", "threshold", "versions", "pacing"])
     parser.add_argument("--clickhouse-python")
     parser.add_argument("--older-python")
     parser.add_argument("--repeat", type=int, default=3)
     args = parser.parse_args()
     RUNS.mkdir(parents=True, exist_ok=True)
     cases = []
-    if args.case == "readers":
+    if args.case == "pacing":
+        gap_file(8192)
+        for rate in [1024, 16384]:
+            for setting in ("on", "off"):
+                cases.append((sys.executable, "arrow", "gap-8192", "gap", setting, rate))
+    elif args.case == "readers":
         taxi()
         readers = [(sys.executable, "arrow", "on"), (sys.executable, "duck", "default")]
         if args.clickhouse_python:
@@ -180,10 +192,10 @@ def study():
             for layout, query in [("source", "narrow"), ("gap-8192", "gap")]:
                 for setting in ("default", "on", "off"):
                     cases.append((python, "arrow", layout, query, setting+"_"+label))
-    print("case version rows GET HEAD bytes unique repeated interrupted")
+    print("case version rows window_ms GET HEAD bytes unique repeated interrupted")
     for trial in range(1, args.repeat+1):
         for case in cases:
-            capture(args, *case, trial)
+            capture(args, *case[:5], trial, *case[5:])
 
 
 if __name__ == "__main__":

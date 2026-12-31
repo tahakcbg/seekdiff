@@ -224,10 +224,18 @@ Run load(const std::string &path, const EventSink &sink) {
             require(!done, "data after end");
             auto obj = json::parse(line);
             auto &o = obj.as_object();
-            if (row == 1)
-                require(number(o, "seekdiff") == 1 && string(o, "policy") == "single-range-v1",
-                        "unsupported trace version or policy");
-            else if (o.contains("end")) {
+            if (row == 1) {
+                require(number(o, "seekdiff") == 1, "unsupported trace version");
+                auto policy = string(o, "policy");
+                if (policy == "paced-single-range-v1") {
+                    reader.run.pacing = {number(o, "delay_ms"), number(o, "rate_kib")};
+                    require(reader.run.pacing.valid() && reader.run.pacing.enabled(),
+                            "invalid pacing");
+                } else
+                    require(policy == "single-range-v1" && !o.contains("delay_ms") &&
+                                !o.contains("rate_kib"),
+                            "unsupported serving policy");
+            } else if (o.contains("end")) {
                 reader.finish(o);
                 done = true;
             } else {

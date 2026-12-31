@@ -224,6 +224,7 @@ $("units").onclick = () => {
 }
 const warnings = []
 runs.forEach(({ info, totals }, i) => {
+  if (info.delay || info.rate) warnings.push(tags[i]+" · Artificial delay "+info.delay+" ms · "+(info.rate?fmt(info.rate)+" KiB/s per connection":"unlimited rate")+".")
   if (info.exit) warnings.push(tags[i] + " workload failed with exit " + info.exit + ".")
   if (!totals.requests) warnings.push(tags[i] + " run recorded no requests.")
 })
@@ -276,6 +277,7 @@ function mapFile(p) {
       .join(" → ") || "Size unknown"
   $("size").title = sizes.map((n) => (n < 0n ? "unknown" : fmt(n) + " bytes")).join(" → ")
   const state = fileState(p)
+  $("spatial").hidden=path===undefined
   $("changed").hidden = !pair || state === "Same"
   $("changed").textContent =
     state === "Changed"
