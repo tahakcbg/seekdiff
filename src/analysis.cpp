@@ -34,14 +34,14 @@ Num consume(const Points &p, size_t &i, Num pos) {
 }
 }
 
-std::vector<Span> differences(const Points &a, const Points &b) {
+std::vector<Span> differences(const Points &a, const Points &b, bool include_shared) {
     std::vector<Span> out;
     size_t i = 0, j = 0;
     Num left = 0, right = 0, prev = 0;
     while (i < a.size() || j < b.size()) {
         Num x =
             (j == b.size() || (i < a.size() && a[i].first < b[j].first)) ? a[i].first : b[j].first;
-        if (left != right && x > prev) {
+        if ((left != right || (include_shared && left)) && x > prev) {
             if (!out.empty() && out.back().end == prev && out.back().before == left &&
                 out.back().after == right)
                 out.back().end = x;
@@ -210,7 +210,7 @@ struct Reader {
     }
 };
 }
-Run load(const std::string &path) {
+Run load(const std::string &path, const EventSink &sink) {
     std::ifstream in(path);
     if (!in)
         throw std::runtime_error("cannot open " + path);
@@ -230,8 +230,11 @@ Run load(const std::string &path) {
             else if (o.contains("end")) {
                 reader.finish(o);
                 done = true;
-            } else
+            } else {
                 reader.event(o);
+                if (sink)
+                    sink(o);
+            }
         }
         require(in.eof() && done, "incomplete trace");
     } catch (const std::exception &e) {

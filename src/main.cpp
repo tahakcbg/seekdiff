@@ -1,3 +1,4 @@
+#include "html.hpp"
 #include "report.hpp"
 #include "server.hpp"
 #include <iostream>
@@ -12,6 +13,7 @@ Usage:
   seekdiff serve ROOT
   seekdiff record --root DIR --output TRACE -- COMMAND [ARG...]
 
+  seekdiff report [BEFORE] TRACE -o FILE.html [--parquet INDEX.json]...
   seekdiff inspect TRACE [--all] [--json]
   seekdiff compare BEFORE AFTER [--all] [--json]
   seekdiff check --baseline BEFORE AFTER LIMIT... [--allow-fixture-changes] [--all] [--json]
@@ -42,6 +44,25 @@ int execute(int argc, char **argv) {
             throw std::runtime_error("missing option value");
         return argv[i];
     };
+    if (cmd == "report") {
+        std::vector<std::string> paths, indexes;
+        std::string output;
+        for (; i < argc; ++i) {
+            std::string_view opt = argv[i];
+            if ((opt == "-o" || opt == "--output") && output.empty())
+                output = value();
+            else if (opt == "--parquet")
+                indexes.emplace_back(value());
+            else if (opt.starts_with("-"))
+                throw std::runtime_error("unexpected option: " + std::string(opt));
+            else
+                paths.emplace_back(opt);
+        }
+        if (paths.empty() || paths.size() > 2 || output.empty())
+            throw std::runtime_error("expected report [BEFORE] TRACE -o FILE.html");
+        sd::html(paths, indexes, output);
+        return 0;
+    }
     if (cmd == "record") {
         const char *root = nullptr;
         const char *out = nullptr;

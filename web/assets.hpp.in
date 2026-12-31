@@ -1,0 +1,7 @@
+#pragma once
+namespace sd {
+constexpr char prefix[] = R"SEEK(@shell@)SEEK";
+constexpr char suffix[] = R"SEEK(</script><script>
+@client@
+</script></body></html>)SEEK";
+}

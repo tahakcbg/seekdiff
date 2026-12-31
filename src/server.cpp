@@ -1,5 +1,6 @@
 #include "server.hpp"
 #include "files.hpp"
+#include "output.hpp"
 #include <boost/asio.hpp>
 #include <boost/beast/core.hpp>
 #include <chrono>
@@ -23,61 +24,6 @@ using net::use_awaitable;
 using net::ip::tcp;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
-
-void check(int error, const char *operation) {
-    if (error)
-        throw std::system_error(error, std::generic_category(), operation);
-}
-
-class Trace {
-    std::string target, temporary;
-    FILE *out = nullptr;
-
-  public:
-    explicit Trace(const char *path) {
-        if (!path)
-            return;
-        target = path;
-        temporary = target + ".XXXXXX";
-        Fd fd(mkstemp(temporary.data()));
-        if (fd.value < 0)
-            check(errno, path);
-        if (fcntl(fd.value, F_SETFD, FD_CLOEXEC) < 0) {
-            int err = errno;
-            unlink(temporary.c_str());
-            check(err, path);
-        }
-        out = fdopen(fd.value, "w");
-        if (!out) {
-            auto error = errno;
-            unlink(temporary.c_str());
-            check(error, path);
-        }
-        fd.value = -1;
-    }
-    Trace(const Trace &) = delete;
-    ~Trace() {
-        if (out)
-            fclose(out);
-        if (!temporary.empty())
-            unlink(temporary.c_str());
-    }
-    explicit operator bool() const {
-        return out;
-    }
-    void write(const json::object &o) {
-        auto line = json::serialize(o);
-        if (std::fputs(line.c_str(), out) < 0 || std::fputc('\n', out) == EOF)
-            check(errno, "write trace");
-    }
-    void publish() {
-        if (fclose(std::exchange(out, nullptr)))
-            check(errno, "close trace");
-        if (rename(temporary.c_str(), target.c_str()))
-            check(errno, "save trace");
-        temporary.clear();
-    }
-};
 
 class Child {
     pid_t pid = -1;
@@ -196,7 +142,7 @@ struct Client {
 
 struct Server {
     Root root;
-    Trace trace;
+    Output trace;
     net::io_context io{1};
     tcp::acceptor listener{io, {net::ip::address_v4::loopback(), 0}};
     net::signal_set signals{io, SIGINT, SIGTERM, SIGCHLD};

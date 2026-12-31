@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>seekdiff · HTTP profile</title>
+<style>@style@</style>
+</head>
+<body>
+<header>
+  <h1><svg width="26" height="24" viewBox="0 0 26 24" aria-hidden="true">
+    <path d="M1 4H17 M7 12H25 M1 20H10" stroke="#83aaff" stroke-width="4"/>
+    <path d="M20 4H25 M1 12H4 M13 20H23" stroke="#51dfc2" stroke-width="4"/>
+  </svg>seekdiff</h1>
+  <div id="names"></div>
+  <button id="about">Run details</button>
+  <button id="help" aria-label="Keyboard shortcuts">?</button>
+</header>
+<main>
+  <div id="warning" hidden></div>
+  <section id="summary">
+    <div class="line"><h2 id="insight"></h2><button class="link" id="units">Exact bytes</button></div>
+    <div class="scroll"><table id="metrics"></table></div>
+  </section>
+  <section id="spatial">
+    <div class="line toolbar">
+      <h2>Byte map</h2>
+      <select id="file" aria-label="Mapped file"></select>
+      <span id="size"></span><button class="link" id="files">All files</button>
+      <div class="space"></div>
+      <button class="link" id="window" title="Enter an exact byte interval"></button>
+      <div class="group">
+        <button id="out" title="Zoom out (−)" aria-label="Zoom out">−</button>
+        <button id="in" title="Zoom in (+)" aria-label="Zoom in">+</button>
+        <button id="fit">Fit selection</button>
+        <button id="reset">Reset</button>
+      </div>
+    </div>
+    <div id="changed" hidden></div>
+    <div id="graph">
+      <canvas id="map" tabindex="0" aria-label="File coverage. Drag to filter, shift-drag to pan, scroll to zoom."></canvas>
+      <div id="focus" hidden></div><div id="cursor" hidden></div><div id="box" hidden></div>
+    </div>
+    <div class="line key">
+      <span><i class="none"></i>Unread</span>
+      <span class="pair"><i class="both"></i>Both</span>
+      <span class="pair"><i class="added"></i>New</span>
+      <span class="pair"><i class="lost"></i>Removed</span>
+      <span><i class="repeat"></i>Repeated</span>
+      <span><i class="stopped"></i>Interrupted</span>
+      <span><i class="edge"></i>GET boundary</span>
+      <span class="space"></span>
+      <span id="hint">Drag to select · Shift-drag to pan · Scroll to zoom</span>
+      <button id="clear" hidden>Clear region ×</button>
+    </div>
+  </section>
+  <section id="network">
+    <div class="line toolbar">
+      <h2>Requests</h2><span id="count"></span>
+      <div class="space"></div>
+      <select id="scope" aria-label="File filter"><option value="file">Mapped file</option><option value="all">All files</option></select>
+      <select class="pair" id="run" aria-label="Run filter"><option value="">Both runs</option><option value="0">A · Baseline</option><option value="1">B · Candidate</option></select>
+      <select id="kind" aria-label="Response filter"><option value="">All responses</option><option>GET</option><option>HEAD</option><option>Full</option><option>Partial</option><option>Repeated</option><option>Errors</option><option>Interrupted</option></select>
+      <input type="search" id="search" placeholder="Filter file, range, status, c:ID" aria-label="Filter requests">
+    </div>
+    <div id="panes">
+      <div id="grid">
+        <div class="columns" id="columns"></div>
+        <div id="list" tabindex="0" role="listbox" aria-label="Requests">
+          <div id="rows"></div>
+        </div>
+      </div>
+      <aside id="detail"></aside>
+    </div>
+  </section>
+</main>
+<div id="tip" hidden></div>
+<dialog id="dialog"><div class="line"><h2 id="title"></h2><button id="close">Close</button></div><div id="content"></div></dialog>
+<script type="application/json" id="data">

@@ -9,7 +9,8 @@ struct Span {
     Num start, end, before, after;
     bool operator==(const Span &) const = default;
 };
-std::vector<Span> differences(const Points &before, const Points &after);
+std::vector<Span> differences(const Points &before, const Points &after,
+                              bool include_shared = false);
 struct Limit {
     Num value;
     bool percent;
@@ -34,5 +35,6 @@ struct Run {
     std::map<std::string, Profile> files;
     Num exit = 0;
 };
-Run load(const std::string &path);
+using EventSink = std::function<void(const json::object &)>;
+Run load(const std::string &path, const EventSink &sink = {});
 }
