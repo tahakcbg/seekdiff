@@ -86,7 +86,7 @@ $("help").onclick = () => {
     ]),
     node(
       "p",
-      "Map intervals exclude the right endpoint. Top and bottom halves of the difference track mark gains and losses. Purple indicates repeat depth. Tiny regions occupy at least one pixel. Zoom for exact boundaries. Request filters affect only the list.",
+      "Map intervals exclude the right endpoint. Coverage Δ shows new bytes above shared bytes and removed bytes below. Purple above or below center shows greater depth in B or A respectively. Tiny regions occupy at least one pixel. Zoom for exact boundaries. Request filters affect only the list.",
     ),
   )
 }

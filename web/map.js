@@ -18,6 +18,7 @@ function fileState(p) {
   return a.hash === b.hash && a.size === b.size ? "Same" : "Changed"
 }
 function mapFile(p) {
+  hideTip()
   path = p
   $("file").value = p
   spans = coverage.get(p) || []
@@ -239,6 +240,7 @@ function redraw() {
   pending = true
 }
 function view(a, b) {
+  hideTip()
   const n = max(1n, min(size, b - a))
   lo = max(0n, min(a, size - n))
   hi = lo + n
@@ -285,11 +287,11 @@ function tooltip(e) {
   }
   const pos = min(hi - 1n, offset(x))
   const s = spans[lowerEnd(spans, pos)]
-  const low = offset(Math.floor(x)),
-    high = offset(Math.floor(x) + 1)
+  const col = min(Math.floor(x), width - 1)
+  const low = offset(col)
+  const high = lo + ((hi - lo) * BigInt(col + 1) + BigInt(width - 1)) / BigInt(width)
   const text = ["Byte " + fmt(pos)]
   if (high - low > 1n && raster) {
-    const col = min(Math.floor(x), width - 1)
     const peak = raster.depth.map((row) => row[col] + "×").join(" / ")
     text.push("Pixel peak " + peak)
     if (pair) {
@@ -307,7 +309,7 @@ function tooltip(e) {
   for (const [i, r] of runs.entries()) {
     const f = r.files.get(path)
     const n = s && s[0] <= pos ? s[i + 2] : 0
-    const label = !f ? "absent" : pos >= f.size ? "outside file" : n + "× written"
+    const label = !f ? "absent" : f.size < 0n ? "unknown size" : pos >= f.size ? "outside file" : n + "× written"
     text.push(tags[i] + "  " + label)
     if (f?.regions.length) {
       const region = f.regions[lowerEnd(f.regions, pos)]

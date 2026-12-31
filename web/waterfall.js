@@ -88,6 +88,7 @@ function filter() {
   $("count").textContent = fmt(visible.length) + " of " + fmt(events.length)
   $("rows").style.height = visible.length * height + "px"
   $("list").scrollTop = 0
+  if (visible.length && visible[0].f.path !== path) mapFile(visible[0].f.path)
   selected = visible[0] || null
   headings()
   renderRows()

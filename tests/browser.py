@@ -106,6 +106,10 @@ def exercise(browser, binary, base):
         page.keyboard.up("Shift")
         frame(page)
         assert page.inner_text("#window") != before
+        page.mouse.move(x+275, y+40)
+        assert page.is_visible("#tip")
+        page.keyboard.press("ArrowRight")
+        assert not page.is_visible("#tip")
         page.click("#reset")
         frame(page)
         page.mouse.move(x+105, y+40)
@@ -120,6 +124,11 @@ def exercise(browser, binary, base):
     page.select_option("#file", index=40)
     assert page.inner_text("#count") == "1 of 500"
     page.select_option("#scope", "all")
+    page.fill("#search", "part-0042")
+    frame(page)
+    assert page.input_value("#file") == "/part-0042.bin"
+    assert page.is_visible("#focus")
+    page.fill("#search", "")
     page.focus("#list")
     page.keyboard.press("End")
     assert "0499" in page.inner_text("#detail")
