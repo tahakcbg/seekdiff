@@ -64,7 +64,7 @@ void html(const std::vector<std::string> &paths, const std::vector<std::string> 
         same_file(output, path);
     for (auto &path : indexes)
         same_file(output, path);
-    Output out(output.c_str());
+    Output out(output);
     out.append(prefix);
     out.append("{\"runs\":[");
     std::vector<Run> runs;

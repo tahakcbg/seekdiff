@@ -15,24 +15,20 @@ class Output {
     FILE *out = nullptr;
 
   public:
-    explicit Output(const char *path) {
-        if (!path)
-            return;
-        target = path;
-        temporary = target + ".XXXXXX";
+    explicit Output(const std::string &path) : target(path), temporary(path + ".XXXXXX") {
         Fd fd(mkstemp(temporary.data()));
         if (fd.value < 0)
-            check(errno, path);
+            check(errno, path.c_str());
         if (fcntl(fd.value, F_SETFD, FD_CLOEXEC) < 0) {
             int err = errno;
             unlink(temporary.c_str());
-            check(err, path);
+            check(err, path.c_str());
         }
         out = fdopen(fd.value, "w");
         if (!out) {
             auto error = errno;
             unlink(temporary.c_str());
-            check(error, path);
+            check(error, path.c_str());
         }
         fd.value = -1;
     }
@@ -43,11 +39,8 @@ class Output {
         if (!temporary.empty())
             unlink(temporary.c_str());
     }
-    explicit operator bool() const {
-        return out;
-    }
     void append(std::string_view chunk) {
-        if (fwrite(chunk.data(), 1, chunk.size(), out) != chunk.size())
+        if (!out || fwrite(chunk.data(), 1, chunk.size(), out) != chunk.size())
             throw std::runtime_error("cannot write " + target);
     }
     void write(const json::object &o) {

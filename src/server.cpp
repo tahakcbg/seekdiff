@@ -153,7 +153,7 @@ struct Client {
 struct Server {
     Pacing pacing;
     Root root;
-    Output trace;
+    std::optional<Output> trace;
     net::io_context io{1};
     tcp::acceptor listener{io, {net::ip::address_v4::loopback(), 0}};
     net::signal_set signals{io, SIGINT, SIGTERM, SIGCHLD};
@@ -165,7 +165,10 @@ struct Server {
     int result = 0, interrupted = 0;
 
     Server(const char *path, const char *output, Pacing config)
-        : pacing(config), root(path, output), trace(output) {}
+        : pacing(config), root(path, output) {
+        if (output)
+            trace.emplace(output);
+    }
     Num now() const {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
     }
@@ -239,18 +242,18 @@ struct Server {
                 written += static_cast<Num>(sent);
             }
             if (trace)
-                trace.write({{"request", number},
-                             {"connection", id},
-                             {"path", reply.path},
-                             {"method", reply.method},
-                             {"range", reply.range.label},
-                             {"status", status},
-                             {"offset", offset},
-                             {"length", length},
-                             {"written", written},
-                             {"complete", !ec && written == body},
-                             {"start_ns", begin},
-                             {"end_ns", now()}});
+                trace->write({{"request", number},
+                              {"connection", id},
+                              {"path", reply.path},
+                              {"method", reply.method},
+                              {"range", reply.range.label},
+                              {"status", status},
+                              {"offset", offset},
+                              {"length", length},
+                              {"written", written},
+                              {"complete", !ec && written == body},
+                              {"start_ns", begin},
+                              {"end_ns", now()}});
             client.active = false;
             if (ec || !res.keep_alive())
                 break;
@@ -334,12 +337,12 @@ int run(const char *path, const char *output, char **command, Pacing pacing) {
     server.watch();
     if (output) {
         if (pacing.enabled())
-            server.trace.write({{"seekdiff", 1},
-                                {"policy", "paced-single-range-v1"},
-                                {"delay_ms", pacing.delay_ms},
-                                {"rate_kib", pacing.rate_kib}});
+            server.trace->write({{"seekdiff", 1},
+                                 {"policy", "paced-single-range-v1"},
+                                 {"delay_ms", pacing.delay_ms},
+                                 {"rate_kib", pacing.rate_kib}});
         else
-            server.trace.write({{"seekdiff", 1}, {"policy", "single-range-v1"}});
+            server.trace->write({{"seekdiff", 1}, {"policy", "single-range-v1"}});
         if (fcntl(server.listener.native_handle(), F_SETFD, FD_CLOEXEC) < 0)
             check(errno, "listener");
         server.child.start(command, url);
@@ -359,12 +362,12 @@ int run(const char *path, const char *output, char **command, Pacing pacing) {
                 throw std::runtime_error("interrupted while fingerprinting");
         });
         auto files = server.root.fingerprints([&] { server.io.poll(); });
-        server.trace.write({{"end", true},
-                            {"requests", server.requests},
-                            {"elapsed_ns", elapsed},
-                            {"exit", server.result},
-                            {"files", std::move(files)}});
-        server.trace.publish();
+        server.trace->write({{"end", true},
+                             {"requests", server.requests},
+                             {"elapsed_ns", elapsed},
+                             {"exit", server.result},
+                             {"files", std::move(files)}});
+        server.trace->publish();
         std::cerr << "seekdiff: " << server.requests << " requests, exit " << server.result << ", "
                   << output << "\n";
     }
