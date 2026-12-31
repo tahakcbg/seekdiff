@@ -90,6 +90,12 @@ Range parse_range(std::string_view v, Num size) {
     auto a = decimal(first), b = decimal(last);
     if ((!a && !first.empty()) || (!b && !last.empty()) || (!a && !b) || (a && b && *a > *b))
         return invalid;
+    if (a && b && *a == std::numeric_limits<Num>::max() && *a == *b) {
+        first.remove_prefix(first.find_first_not_of('0'));
+        last.remove_prefix(last.find_first_not_of('0'));
+        if (first.size() > last.size() || (first.size() == last.size() && first > last))
+            return invalid;
+    }
     std::string label(v);
     if (!size || (a && *a >= size) || (!a && b == 0))
         return {label, {416}};
