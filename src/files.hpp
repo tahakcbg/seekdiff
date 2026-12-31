@@ -39,6 +39,7 @@ class Root {
 
   public:
     Root(const char *path, bool record);
+    std::string output_path(const char *path) const;
     File open_file(const std::string &path);
     json::object fingerprints(const std::function<void()> &checkpoint);
 };

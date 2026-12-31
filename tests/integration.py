@@ -62,6 +62,9 @@ def workload(mode):
         c.close()
     elif mode == "head":
         request(c, "HEAD")
+    elif mode == "special":
+        for path in ["/socket", "/pipe", "/directory", "/a"]:
+            request(c, path=path)
     elif mode == "missing":
         request(c, path="/gone")
     elif mode == "other":
@@ -252,6 +255,49 @@ class Integration(unittest.TestCase):
         command("check", "--baseline", a, "--max-get-increase", "0", changed, expected=2)
         command("check", "--baseline", a, "--max-get-increase", "0", changed,
                 "--allow-fixture-changes")
+
+    def test_special_entries(self):
+        sock = socket.socket(socket.AF_UNIX)
+        self.addCleanup(sock.close)
+        sock.bind(str(self.root / "socket"))
+        os.mkfifo(self.root / "pipe")
+        (self.root / "directory").mkdir()
+        c = self.serve()
+        for path in ["/socket", "/pipe", "/directory"]:
+            self.assertEqual(request(c, path=path)[0], 404)
+        self.assertEqual(request(c)[2], DATA)
+        rows = list(map(json.loads, self.record("special").read_text().splitlines()))
+        self.assertEqual([e["status"] for e in rows[1:-1]], [404, 404, 404, 200])
+
+    def test_output_aliases(self):
+        alias = self.base / "alias"
+        alias.symlink_to(self.root)
+        external = self.base / "external"
+        external.symlink_to(self.root / "a")
+        hard = self.base / "hard"
+        os.link(self.root / "a", hard)
+        nested = self.root / "nested"
+        nested.mkdir()
+        marker = self.base / "started"
+        for output in [self.root / "a", nested / "trace", alias / "a", alias / "new",
+                       nested / ".." / "a", hard, external]:
+            command("record", "--root", self.root, "--output", output, "--",
+                    "touch", marker, expected=2)
+            self.assertFalse(marker.exists())
+            self.assertEqual((self.root / "a").read_bytes(), DATA)
+        self.assertTrue(external.is_symlink())
+        for name in [str(alias), str(alias) + "/"]:
+            result = subprocess.run([BIN, "serve", name], capture_output=True, text=True, timeout=3)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("symlink", result.stderr)
+        out = self.base / "before"
+        out.write_text("old")
+        out.chmod(0o644)
+        trace = self.record("before")
+        report = self.base / "test.html"
+        command("report", trace, "-o", report)
+        for output in [trace, report]:
+            self.assertEqual(output.stat().st_mode & 0o777, 0o600)
 
     def test_identity(self):
         trace = self.record("before")

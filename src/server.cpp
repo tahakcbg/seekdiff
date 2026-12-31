@@ -167,7 +167,7 @@ struct Server {
     Server(const char *path, const char *output, Pacing config)
         : pacing(config), root(path, output) {
         if (output)
-            trace.emplace(output);
+            trace.emplace(root.output_path(output));
     }
     Num now() const {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();

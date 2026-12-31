@@ -1,6 +1,7 @@
 #include "files.hpp"
 #include <array>
 #include <fcntl.h>
+#include <filesystem>
 #include <memory>
 #include <openssl/evp.h>
 #include <system_error>
@@ -107,11 +108,46 @@ ssize_t read_at(int fd, char *dest, size_t count, Num offset) {
     } while (n < 0 && errno == EINTR);
     return n;
 }
-Root::Root(const char *path, bool record)
-    : root(open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)), recording(record) {
-    if (root.value < 0)
-        throw std::system_error(errno, std::generic_category(), path);
+Root::Root(const char *path, bool record) : recording(record) {
+    std::string name(path);
+    while (name.size() > 1 && name.back() == '/')
+        name.pop_back();
+    root = Fd(open(name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+    if (root.value < 0) {
+        int err = errno;
+        struct stat st{};
+        if (!lstat(name.c_str(), &st) && S_ISLNK(st.st_mode))
+            throw std::runtime_error("fixture root is a symlink, use the real directory: " + name);
+        throw std::system_error(err, std::generic_category(), path);
+    }
 }
+
+std::string Root::output_path(const char *path) const {
+    namespace fs = std::filesystem;
+    auto output = fs::absolute(path);
+    auto parent = fs::canonical(output.parent_path());
+    struct stat fixture{}, st{};
+    if (fstat(root.value, &fixture))
+        throw std::system_error(errno, std::generic_category(), "stat fixture root");
+    for (auto dir = parent;; dir = dir.parent_path()) {
+        if (stat(dir.c_str(), &st))
+            throw std::system_error(errno, std::generic_category(), dir.string());
+        if (st.st_dev == fixture.st_dev && st.st_ino == fixture.st_ino)
+            throw std::runtime_error("recording output must be outside the fixture root: " +
+                                     output.string());
+        if (dir == dir.root_path())
+            break;
+    }
+    output = parent / output.filename();
+    if (!lstat(output.c_str(), &st)) {
+        if (!S_ISREG(st.st_mode) || st.st_nlink != 1)
+            throw std::runtime_error("recording output must be a regular file without links: " +
+                                     output.string());
+    } else if (errno != ENOENT)
+        throw std::system_error(errno, std::generic_category(), path);
+    return output.string();
+}
+
 File Root::open_file(const std::string &path) {
     std::string_view rest(path);
     if (rest.empty())
@@ -124,7 +160,14 @@ File Root::open_file(const std::string &path) {
         int flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
         if (sep != rest.npos)
             flags |= O_DIRECTORY;
-        Fd next(openat(file.value < 0 ? root.value : file.value, name.c_str(), flags));
+        int parent = file.value < 0 ? root.value : file.value;
+        if (sep == rest.npos) {
+            struct stat entry{};
+            if (fstatat(parent, name.c_str(), &entry, AT_SYMLINK_NOFOLLOW) == 0 &&
+                !S_ISREG(entry.st_mode))
+                return File{};
+        }
+        Fd next(openat(parent, name.c_str(), flags));
         if (next.value < 0) {
             if (errno == ENOENT || errno == ENOTDIR || errno == ELOOP || errno == EACCES ||
                 errno == ENAMETOOLONG)
