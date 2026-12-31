@@ -1,0 +1,193 @@
+import argparse
+import hashlib
+import inspect
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import urllib.request
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from arrow_read import Remote
+from parquet_index import index
+
+
+SOURCE = "https://d37ci6vzurychx.cloudfront.net/trip-data/green_tripdata_2024-01.parquet"
+SHA = "1512a953bed564ac68dcb622827424dfb4f68ad93c2a4572e50ef6ab0b09c1ad"
+ROOT = Path("fixtures/study")
+RUNS = Path("runs/study")
+NARROW = ["VendorID", "PULocationID", "DOLocationID", "payment_type"]
+WIDE = NARROW + ["RatecodeID", "passenger_count", "trip_distance", "fare_amount",
+                 "extra", "mta_tax", "tip_amount", "tolls_amount", "total_amount"]
+PROJECTIONS = {"narrow": NARROW, "wide": WIDE, "zone74": NARROW, "gap": ["x", "y"]}
+
+
+def fixture(layout):
+    directory = ROOT / layout
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory / "data.parquet"
+
+
+def taxi():
+    path = fixture("source")
+    if not path.exists():
+        with urllib.request.urlopen(SOURCE, timeout=30) as response:
+            data = response.read(2_000_000)
+        if hashlib.sha256(data).hexdigest() != SHA:
+            raise ValueError("unexpected TLC download")
+        path.write_bytes(data)
+    if hashlib.sha256(path.read_bytes()).hexdigest() != SHA:
+        raise ValueError("TLC file changed")
+    table = pq.read_table(path)
+    for layout, data in [("original", table), ("sorted", table.sort_by("PULocationID"))]:
+        pq.write_table(data, fixture(layout), compression="snappy", row_group_size=4096)
+
+
+def gap_file(target):
+    rows = 128
+    groups = 32
+    path = fixture(f"gap-{target}")
+    padding = target - rows * 4
+    for _ in range(5):
+        table = pa.table({"x": np.arange(rows*groups, dtype=np.int32),
+                          "skip": pa.array(([bytes(padding)] + [b""]*(rows-1))*groups),
+                          "y": np.arange(rows*groups, dtype=np.int32)*2})
+        pq.write_table(table, path, row_group_size=rows, use_dictionary=False,
+                       compression=None, write_statistics=False)
+        meta = pq.read_metadata(path)
+        gaps = []
+        for i in range(groups):
+            group = meta.row_group(i)
+            left, right = group.column(0), group.column(2)
+            gaps.append(right.data_page_offset - left.data_page_offset - left.total_compressed_size)
+        if set(gaps) == {target}:
+            return
+        padding += target - gaps[0]
+    raise ValueError(f"cannot synthesize gap {target}")
+
+
+def rows(table):
+    return list(zip(*(col.to_pylist() for col in table.columns)))
+
+
+def canonical(result):
+    return sorted(result, key=lambda row: tuple((v is None, v) for v in row))
+
+
+def workload(engine, layout, query, setting):
+    pa.set_cpu_count(1)
+    pa.set_io_thread_count(1)
+    columns = PROJECTIONS[query]
+    selective = query == "zone74"
+    sql = "SELECT " + ",".join(columns) + " FROM {}"
+    if selective:
+        sql += " WHERE PULocationID = 74"
+    url = os.environ["SEEKDIFF_URL"] + "/data.parquet"
+    if engine == "arrow":
+        kwargs = {} if setting == "default" else {"pre_buffer": setting == "on"}
+        with Remote() as source:
+            if selective:
+                actual = pq.read_table(source, columns=columns, filters=[("PULocationID", "=", 74)],
+                                       use_threads=False, **kwargs)
+            else:
+                actual = pq.ParquetFile(source, **kwargs).read(columns=columns, use_threads=False)
+        result = rows(actual)
+        version = pa.__version__
+        settings = dict(pre_buffer=kwargs.get("pre_buffer", inspect.signature(pq.ParquetFile)
+                                              .parameters["pre_buffer"].default),
+                        use_threads=False, io_threads=1, argument=setting)
+    elif engine == "duck":
+        import duckdb
+        version = duckdb.__version__
+        settings = dict(threads=1, enable_external_file_cache=False, enable_http_metadata_cache=False)
+        with duckdb.connect(config=settings) as db:
+            db.execute("LOAD httpfs")
+            result = db.execute(sql.format("read_parquet(?)"), [url]).fetchall()
+    else:
+        import chdb
+        version = str(chdb.query("SELECT version()", "CSV")).strip().strip('"')
+        settings = dict(max_threads=1, chdb=chdb.__version__)
+        statement = sql.format(f"url('{url}', Parquet)") + " SETTINGS max_threads=1"
+        data = chdb.query(statement, "Arrow")
+        result = rows(pa.ipc.open_file(data.bytes()).read_all())
+    reference = fixture(layout if query == "gap" else "source")
+    expected = rows(pq.read_table(reference, columns=columns, use_threads=False))
+    if selective:
+        expected = [row for row in expected if row[1] == 74]
+    if canonical(expected) != canonical(result):
+        raise ValueError(f"result differs from reference for {engine}/{query}")
+    print(json.dumps(dict(reader=engine, version=version, settings=settings, rows=len(result))))
+
+
+def capture(args, python, engine, layout, query, setting, trial):
+    name = f"{layout}-{query}-{engine}-{setting}-{trial}"
+    trace = RUNS / (name + ".jsonl")
+    command = [args.binary, "record", "--root", fixture(layout).parent, "--output", trace,
+               "--", python, __file__, "child", engine, layout, query, setting.split("_")[0]]
+    child = subprocess.check_output(command, timeout=60)
+    info = json.loads(child)
+    summary = json.loads(subprocess.check_output([args.binary, "inspect", trace, "--json"]))
+    totals = summary["totals"]
+    if totals["errors"] or not totals["get"]:
+        raise ValueError(f"unexpected responses in {trace}")
+    with trace.open() as f:
+        footer = json.loads(list(f)[-1])
+    key = layout + ".index.json"
+    (RUNS / key).write_text(json.dumps(index(fixture(layout))))
+    info.update(workload=query, layout=layout, repetition=trial, columns=PROJECTIONS[query],
+                source="generated" if query == "gap" else SOURCE, fixture=footer["files"],
+                serving="single-range-v1", trace=trace.name, trace_sha256=hashlib.sha256(trace.read_bytes()).hexdigest(),
+                totals=totals, writer=pa.__version__)
+    trace.with_suffix(".manifest.json").write_text(json.dumps(info, indent=2)+"\n")
+    print(name, info["version"], info["rows"], *(totals[k] for k in
+          ["get", "head", "bytes", "unique", "repeated", "interrupted"]), flush=True)
+
+
+def study():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("binary")
+    parser.add_argument("case", choices=["readers", "threshold", "versions"])
+    parser.add_argument("--clickhouse-python")
+    parser.add_argument("--older-python")
+    parser.add_argument("--repeat", type=int, default=3)
+    args = parser.parse_args()
+    RUNS.mkdir(parents=True, exist_ok=True)
+    cases = []
+    if args.case == "readers":
+        taxi()
+        readers = [(sys.executable, "arrow", "on"), (sys.executable, "duck", "default")]
+        if args.clickhouse_python:
+            readers.append((args.clickhouse_python, "clickhouse", "default"))
+        for layout, query in [("source", "narrow"), ("source", "wide"), ("original", "zone74"),
+                              ("sorted", "zone74")]:
+            for python, engine, setting in readers:
+                cases.append((python, engine, layout, query, setting))
+    elif args.case == "threshold":
+        for n in [4096, 8191, 8192, 8193, 16384]:
+            gap_file(n)
+            for setting in ("off", "on"):
+                cases.append((sys.executable, "arrow", f"gap-{n}", "gap", setting))
+    else:
+        if not args.older_python:
+            parser.error("versions needs --older-python")
+        taxi()
+        gap_file(8192)
+        for python, label in [(args.older_python, "old"), (sys.executable, "new")]:
+            for layout, query in [("source", "narrow"), ("gap-8192", "gap")]:
+                for setting in ("default", "on", "off"):
+                    cases.append((python, "arrow", layout, query, setting+"_"+label))
+    print("case version rows GET HEAD bytes unique repeated interrupted")
+    for trial in range(1, args.repeat+1):
+        for case in cases:
+            capture(args, *case, trial)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["child"]:
+        workload(*sys.argv[2:])
+    else:
+        study()
