@@ -163,12 +163,7 @@ struct Reader {
             if (opened.contains(path)) {
                 auto &info = files.at(path).as_object();
                 f.size = number(info, "size");
-                f.hash = string(info, "sha256");
-                require(f.hash.size() == 64 &&
-                            f.hash.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos,
-                        "invalid SHA-256");
-                for (auto &c : f.hash)
-                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                f.hash = normalize_digest(string(info, "sha256"));
                 require(f.size >= f.required_size && (!f.full_size || f.size == *f.full_size),
                         "inconsistent file size");
             }

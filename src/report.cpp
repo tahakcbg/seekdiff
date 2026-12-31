@@ -154,14 +154,17 @@ int report(const Run *before, const Run &after, const Options &options) {
         bool a = before && before->files.contains(path), b = after.files.contains(path);
         auto &left = a ? before->files.at(path) : empty;
         auto &right = b ? after.files.at(path) : empty;
+        bool unverified = a && b && (left.hash.empty() || right.hash.empty());
         bool changed = a && b && (left.hash != right.hash || left.size != right.size);
-        std::string state = !before   ? "observed"
-                            : !a      ? "new"
-                            : !b      ? "removed"
-                            : changed ? "changed"
-                                      : "same";
+        std::string state = !before      ? "observed"
+                            : !a         ? "new"
+                            : !b         ? "removed"
+                            : unverified ? "unverified"
+                            : changed    ? "changed"
+                                         : "same";
         if (checking && changed && !options.allow_changes && error.empty())
-            error = "fixture changed: " + path + " (use --allow-fixture-changes for layout tests)";
+            error = (unverified ? "fixture identity unavailable: " : "fixture changed: ") + path +
+                    " (use --allow-fixture-changes for layout tests)";
         auto spans = differences(left.points, right.points);
         auto selections = selection_changes(left, right);
         if (options.json) {

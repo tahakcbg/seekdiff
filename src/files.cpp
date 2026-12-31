@@ -52,13 +52,25 @@ std::string sha256(const File &file, const std::function<void()> &checkpoint) {
     unsigned char digest[32];
     if (EVP_DigestFinal_ex(ctx.get(), digest, nullptr) != 1)
         throw std::runtime_error("SHA-256 failed");
+    constexpr char lower[] = "0123456789abcdef";
     std::string out;
     for (auto c : digest) {
-        out += hex[c >> 4];
-        out += hex[c & 15];
+        out += lower[c >> 4];
+        out += lower[c & 15];
     }
     return out;
 }
+}
+std::string normalize_digest(std::string digest) {
+    if (digest.size() != 64)
+        throw std::runtime_error("invalid SHA-256");
+    for (auto &c : digest) {
+        if (digit(c) < 0)
+            throw std::runtime_error("invalid SHA-256");
+        if (c >= 'A' && c <= 'F')
+            c = static_cast<char>(c + ('a' - 'A'));
+    }
+    return digest;
 }
 std::string canonical(std::string_view s) {
     s = s.substr(0, s.find('?'));

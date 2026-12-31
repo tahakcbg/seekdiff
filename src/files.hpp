@@ -28,6 +28,7 @@ struct File {
     time_t modified = 0;
     std::string tag;
 };
+std::string normalize_digest(std::string digest);
 std::string canonical(std::string_view target);
 ssize_t read_at(int fd, char *dest, size_t count, Num offset);
 

@@ -39,7 +39,7 @@ json::object index_file(const std::string &path, const std::map<std::string, Num
     std::string raw(std::istreambuf_iterator<char>(input), {});
     auto data = json::parse(raw);
     auto &obj = data.as_object();
-    auto hash = std::string(obj.at("sha256").as_string());
+    auto hash = normalize_digest(std::string(obj.at("sha256").as_string()));
     auto n = obj.at("size").as_int64();
     if (obj.at("parquet").as_int64() != 1 || !hashes.contains(hash) || hashes.at(hash) != n)
         throw std::runtime_error("Parquet index does not match a recorded fixture: " + path);

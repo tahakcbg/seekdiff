@@ -1,4 +1,5 @@
 import concurrent.futures
+import hashlib
 import http.client
 import json
 import os
@@ -61,6 +62,8 @@ def workload(mode):
         c.close()
     elif mode == "head":
         request(c, "HEAD")
+    elif mode == "missing":
+        request(c, path="/gone")
     elif mode == "other":
         request(c, path="/b")
     elif mode == "fail":
@@ -249,6 +252,21 @@ class Integration(unittest.TestCase):
         command("check", "--baseline", a, "--max-get-increase", "0", changed, expected=2)
         command("check", "--baseline", a, "--max-get-increase", "0", changed,
                 "--allow-fixture-changes")
+
+    def test_identity(self):
+        trace = self.record("before")
+        footer = json.loads(trace.read_text().splitlines()[-1])
+        self.assertEqual(footer["files"]["/a"]["sha256"], hashlib.sha256(DATA).hexdigest())
+        missing = self.record("missing")
+        self.assertIn("/gone  unverified", command("compare", missing, missing))
+        (self.root / "gone").write_bytes(DATA)
+        present = self.base / "present"
+        command("record", "--root", self.root, "--output", present, "--",
+                sys.executable, __file__, "child", "missing")
+        for other in [missing, present]:
+            diff = json.loads(command("compare", missing, other, "--json"))
+            self.assertEqual(diff["files"]["/gone"]["state"], "unverified")
+        command("check", "--baseline", missing, present, "--max-get-increase", "0", expected=2)
 
     def test_preserve_boundaries(self):
         diff = json.loads(command("compare", self.record("before"), self.record("split"), "--json"))

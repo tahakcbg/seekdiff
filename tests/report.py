@@ -95,7 +95,14 @@ class Report(unittest.TestCase):
         args = [self.source, "--parquet", index, "-o", self.out]
         data = self.report(*args)
         self.assertEqual(data["indexes"][0]["regions"][0][-1], name)
-        for invalid in [dict(sha256="b"*64), dict(size=3), dict(regions=[[0, 4, name], [1, 5, name]])]:
+        for digest in ["A"*64, "aA"*32]:
+            self.rows[-1]["files"]["/a"]["sha256"] = digest
+            self.save()
+            index.write_text(json.dumps(obj | dict(sha256=digest.swapcase())))
+            data = self.report(*args)
+            self.assertEqual(data["indexes"][0]["hash"], self.hash)
+            self.assertEqual(data["runs"][0]["info"]["files"][0]["hash"], self.hash)
+        for invalid in [dict(sha256="Z"*64), dict(sha256="b"*64), dict(size=3), dict(regions=[[0, 4, name], [1, 5, name]])]:
             index.write_text(json.dumps(obj | invalid))
             self.report(*args, expected=2)
 
