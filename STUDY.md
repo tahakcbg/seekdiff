@@ -20,11 +20,13 @@ used a seekable Python adapter, one I/O thread, no threaded decoding and
 explicit pre-buffering. DuckDB used httpfs with one thread, with its
 external file and HTTP metadata caches off. ClickHouse used the [URL table
 function](https://clickhouse.com/docs/sql-reference/table-functions/url)
-with max_threads=1, although its background I/O can still overlap. The
-numbers compare these access paths and should not be read as a ranking of
-the engines.
+with `max_threads=1`, although its background I/O can still overlap.
 
-## Removing reads in ClickHouse
+All byte counts measure server writes, and we ran three trials per
+configuration unless stated otherwise. The numbers apply to these access
+paths and should not be read as a general ranking of the readers.
+
+## What changed in ClickHouse?
 
 The first trace shows a 1,362,284-byte full response, two 131,072-byte tail
 reads and a range from byte 4 to 1,348,771 exclusive. To find out which of
@@ -40,17 +42,113 @@ system.settings) to 8,192.
 | Inferred | 8,192 | 8 | 1,720,983 | 1,362,284 | 358,699 |
 | Explicit | 8,192 | 6 | 227,627 | 217,971 | 9,656 |
 
-With the explicit schema, the full response and one tail read disappeared.
-Lowering the threshold also split the broad range into five smaller reads.
-You can see this in the comparison below, where the candidate skips both
-timestamp chunks. The remaining 9,656 repeated bytes are the payment_type
-chunk inside the tail read.
+With an explicit schema, the full response and one tail read disappeared.
+That fits the [URL
+reader](https://github.com/chdb-io/chdb/blob/93a332f3b08a5c247e17ba9bcd12dd2a45ed3593/src/Storages/StorageURL.cpp#L2087-L2089),
+which opens a separate input for schema inference. The trace alone cannot
+tell us how much of the full response ClickHouse consumed.
 
-The trace measures server writes, so it cannot tell us how much of a full
-response the reader used. The smaller transfer also costs two more GETs than
-the defaults, which may matter on a higher-latency path.
+At 8 KiB the broad scan split into five smaller reads. Most of the saving
+comes from the two timestamp chunks that the query never asked for: they
+explain 1,801,528 bytes of the 2,745,568-byte reduction (65.6%). Together
+they occupy 900,764 bytes, and the baseline wrote them twice, once in the
+full response and once in the scan. The candidate skipped both. Its 9,656
+repeated bytes cover payment_type inside the tail probe. These counts sum
+intersections with written prefixes, so they include dictionary pages and
+exclude gaps between chunks.
 
-## Does sorting help?
+### Why three adjacent GETs?
+
+The candidate requested the following half-open ranges on three connections.
+The split was the same in every trial. The overlap was not, because it
+depends on scheduling, as does request order: all three were in flight
+together in two of the original three trials. In the pictured one their
+service spans overlapped for 31,584 ns.
+
+| Offsets | Bytes | Contents |
+| --- | ---: | --- |
+| [910510, 910918) | 408 | PULocationID dictionary |
+| [910918, 945545) | 34,627 | Pickup data, 67-byte gap, dropoff dictionary |
+| [945545, 991717) | 46,172 | DOLocationID data |
+
+The tested chDB build reports Git commit `93a332f3`. Its Parquet V3 reader
+[registers dictionary pages
+separately](https://github.com/chdb-io/chdb/blob/93a332f3b08a5c247e17ba9bcd12dd2a45ed3593/src/Processors/Formats/Impl/Parquet/Reader.cpp#L2029-L2058).
+The seek setting also sets a [task extension
+limit](https://github.com/chdb-io/chdb/blob/93a332f3b08a5c247e17ba9bcd12dd2a45ed3593/src/Processors/Formats/Impl/ParquetV3BlockInputFormat.cpp#L177-L181)
+of four times its value. When it extends to the right, the
+[prefetcher](https://github.com/chdb-io/chdb/blob/93a332f3b08a5c247e17ba9bcd12dd2a45ed3593/src/Processors/Formats/Impl/Parquet/Prefetcher.cpp#L594-L610)
+compares that limit with the distance from the initial range's end to the
+next range's end, and stops if the two are equal. An individual range can
+still be longer than the limit.
+
+If that reading of the code is right, there should be three boundaries.
+Extending the 408-byte dictionary through the pickup data requires more than
+34,123 bytes, through the next dictionary more than 34,627, and through both
+chunks more than 80,799. We varied only the seek setting and saw each
+transition where we expected it, in three trials.
+
+| Seek setting in bytes | GET lengths in offset order within [910510, 991717) |
+| ---: | --- |
+| 8,192 or 8,530 | 408 + 34,627 + 46,172 |
+| 8,531 or 8,656 | 34,531 + 437 + 46,172 |
+| 8,657 or 20,199 | 35,035 + 46,172 |
+| 20,200 | 81,207 |
+
+Separate [random
+reads](https://github.com/chdb-io/chdb/blob/93a332f3b08a5c247e17ba9bcd12dd2a45ed3593/src/Processors/Formats/Impl/Parquet/Prefetcher.cpp#L142-L155)
+can overlap even with one query thread. The server sees connection IDs and
+service spans, but has no way to identify the client's worker threads.
+
+## Does the result hold on a larger file?
+
+The January 2024 yellow taxi file has 2,964,624 rows in three row groups and
+takes up 49,961,641 bytes. We ran the same projection three times per
+configuration, so the ranges below are observed minima and maxima. Every run
+issued one HEAD in addition to the GETs.
+
+| Schema | Seek bytes | GETs | Total body bytes | Body bytes in 206 responses |
+| --- | ---: | ---: | ---: | ---: |
+| Inferred | 4,194,304 | 9 | 8,913,144 to 10,566,732 | 6,817,292 |
+| Explicit | 4,194,304 | 7 | 6,317,676 | 6,317,676 |
+| Inferred | 8,192 | 21 | 8,913,144 to 10,837,276 | 6,817,292 |
+| Explicit | 8,192 | 19 | 6,317,676 | 6,317,676 |
+
+**Lowering the threshold saved no range bytes.** In each group the gap
+between VendorID and PULocationID was already more than 9 million bytes, so
+both settings skipped it. The smaller setting only split the same coverage
+across 12 more GETs. With an explicit schema, peak overlap also rose from
+three to four or five requests. For both DuckDB and Arrow, the server wrote
+5,883,596 bytes across seven GETs.
+
+Every inferred-schema run had one interrupted 200 response, of which the
+server wrote between 2,095,852 and 4,019,984 bytes. That is where the
+variability on the original file comes from. Inference also added one
+499,616-byte tail read, consistent with the [adaptive footer
+probe](https://github.com/chdb-io/chdb/blob/93a332f3b08a5c247e17ba9bcd12dd2a45ed3593/src/Processors/Formats/Impl/Parquet/Reader.cpp#L404-L415)
+of 1% of file size, bounded between 128 KiB and 2 MiB.
+
+### Selective read
+
+The source has no min/max statistics for the pickup zone, so a reader cannot
+skip groups by it. We sorted all columns by PULocationID and wrote a
+separate 69,692,802-byte Snappy file in 12 groups of up to 262,144 rows. In
+that file only group 1 (zero-based) could contain zone 74, and the predicate
+returned 6,144 rows. Both columns of the comparison below use this file.
+
+| ClickHouse schema | Seek bytes | All rows, GETs / bytes | Zone 74, GETs / bytes |
+| --- | ---: | ---: | ---: |
+| Inferred | 4,194,304 | 24 to 25 / 10,646,134 to 13,808,962 | 5 / 3,858,298 to 5,741,366 |
+| Explicit | 4,194,304 | 23 / 7,853,354 | 3 / 1,065,518 |
+| Inferred | 8,192 | 61 / 7,693,192 to 10,236,796 | 8 / 3,858,298 to 5,956,750 |
+| Explicit | 8,192 | 59 / 4,900,412 | 6 / 1,065,518 |
+
+With the schema supplied and the default threshold, the filtered trace has
+one 696,928-byte tail and two ranges within group 1. In the unfiltered
+inferred case even the number of ranges varied, so check for interruptions
+before you use total bytes as a CI limit.
+
+## Green taxi row-group reads
 
 We rewrote all 20 columns to Snappy Parquet in groups of 4,096 rows, first
 in source order and then sorted by pickup zone. The narrow projection with
@@ -63,12 +161,30 @@ groups qualify in source order, and only groups 3 to 6 after sorting.
 | Arrow dataset reader | 30 → 10 | 241,069 → 95,251 |
 | ClickHouse, inferred schema | 4 → 4 | 3,495,469 → 2,308,124 |
 
-Sorting also changed the file size, from 1,633,654 to 1,611,669 bytes, and
-offsets in the two layouts do not correspond logically. To check the
-results, we read the full columns of the original file locally, filtered
-them in Python and compared every result with that as a sorted multiset of
-tuples. The values, nulls and multiplicity have to match, while row order
-and types may differ.
+If you only count GETs, ClickHouse seems to gain nothing from pruning. In
+fact its scan shrank from 1,599,671 to 434,311 bytes, but the sorted run
+still wrote a full file and two 131,072-byte tails. Supplying the schema
+removed the full response and one tail on each layout, and the sorted total
+fell to 565,383 bytes.
+
+On the sorted file, DuckDB fetched adjacent pickup and dropoff chunks
+separately for every qualifying group. For group 3 the ranges were [419381,
+419506) and [419506, 424352). When we removed the filter, they merged into
+[419381, 424352). This agrees with DuckDB 1.4.4's [filter-dependent lazy
+fetching](https://github.com/duckdb/duckdb/blob/6ddac802ffa9bcfbcc3f5f0d71de5dff9b0bc250/extension/parquet/parquet_reader.cpp#L1340-L1372):
+a reader that fetches the other columns on demand can skip them when the
+filter rejects every row.
+
+Sorting also changed the file size, from 1,633,654 to 1,611,669 bytes, so
+the same offset may refer to different logical data in the two layouts.
+
+To check the results, we compared the full multiset of projected rows from
+both taxi files with a local read of the original and applied the predicate
+independently in Python. The green check compares tuples including nulls.
+For yellow we first verified that all four columns contain non-null
+integers, then compared lexicographically sorted NumPy arrays. Either way
+the values and their multiplicity have to match, while the order of the
+results may differ.
 
 ## One extra byte between chunks
 
@@ -96,7 +212,14 @@ therefore bridges all 32 gaps and adds exactly 262,144 bytes. At 8,193,
 adjacent columns across group boundaries still combine, which gives 33 data
 GETs plus the footer GET.
 
-### Version control
+The first GET fetched [237095, 302631). The coalesced data GET fetched [4,
+296772), so 59,677 bytes of the probe were read twice. Arrow [reads the
+footer](https://github.com/apache/arrow/blob/beccec0d0c451b7aa3e4530416ac431b3c035c69/cpp/src/parquet/file_reader.cc#L440-L454)
+separately and [creates a new cache for
+pre-buffering](https://github.com/apache/arrow/blob/beccec0d0c451b7aa3e4530416ac431b3c035c69/cpp/src/parquet/file_reader.cc#L378-L404).
+The overlap is with the probe, which extends beyond the serialized footer.
+
+### PyArrow versions
 
 With the pre_buffer argument omitted, ParquetFile in PyArrow 23.0.1 made 65
 GETs (100,160 bytes) on the 8,192-byte fixture, and in 25.0.1 it made 2
@@ -127,15 +250,13 @@ variability. See [pacing semantics](TRACE.md#optional-response-pacing).
 ## Reproduction
 
 We used an Apple M4 Pro with macOS arm64, a Release build, Python 3.12.13
-and NumPy 2.3.5. GET and byte counts were stable over three trials, apart
-from the separately timed five-trial pacing experiment, and each run had one
-HEAD.
+and NumPy 2.3.5. The script verifies the SHA-256 of each download and
+rechecks cached files. The repository contains no TLC data.
 
-The script downloads [one TLC
-file](https://d37ci6vzurychx.cloudfront.net/trip-data/green_tripdata_2024-01.parquet)
-and verifies its SHA-256,
-`1512a953bed564ac68dcb622827424dfb4f68ad93c2a4572e50ef6ab0b09c1ad`. It
-writes the fixtures locally. The repository contains no TLC data.
+- [Green](https://d37ci6vzurychx.cloudfront.net/trip-data/green_tripdata_2024-01.parquet)
+  `1512a953bed564ac68dcb622827424dfb4f68ad93c2a4572e50ef6ab0b09c1ad`
+- [Yellow](https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet)
+  `c4d59da7bbc8abaeeeb1727947ee93d9891a71acb42854bd80db1571b2030510`
 
 After the [build](README.md#build), run this from the repository root.
 
@@ -145,9 +266,19 @@ uv pip install -r examples/requirements.txt
 .venv/bin/python -c 'import duckdb; duckdb.sql("INSTALL httpfs")'
 uv venv --python 3.12 build/ch
 uv pip install --python build/ch/bin/python chdb==4.6.0 chdb-core==26.12.0 pyarrow==25.0.1 numpy==2.3.5 pandas==3.1.2
+.venv/bin/python examples/investigate.py build/seekdiff readers --clickhouse-python build/ch/bin/python
+build/seekdiff report runs/study/source-narrow-clickhouse-default-1.jsonl runs/study/source-narrow-clickhouse-both-1.jsonl --parquet runs/study/source.index.json -o runs/taxi.html
+```
+
+Open `runs/taxi.html` to see the comparison from the README. The next
+commands run the additional controls, the larger fixture and the version
+tests.
+
+```sh
 uv venv --python 3.12 build/v23
 uv pip install --python build/v23/bin/python pyarrow==23.0.1 numpy==2.3.5
-.venv/bin/python examples/investigate.py build/seekdiff readers --clickhouse-python build/ch/bin/python
+.venv/bin/python examples/investigate.py build/seekdiff boundaries --clickhouse-python build/ch/bin/python
+.venv/bin/python examples/investigate.py build/seekdiff yellow --clickhouse-python build/ch/bin/python
 .venv/bin/python examples/investigate.py build/seekdiff threshold
 .venv/bin/python examples/investigate.py build/seekdiff versions --older-python build/v23/bin/python
 .venv/bin/python examples/investigate.py build/seekdiff pacing --repeat 5
@@ -155,11 +286,11 @@ uv pip install --python build/v23/bin/python pyarrow==23.0.1 numpy==2.3.5
 
 Each run under `runs/study` has a manifest with its reader, settings, trial,
 source, fixture identity, trace hash, serving policy, row count and totals.
-To skip ClickHouse, leave out its environment and flag.
+The boundaries and yellow cases need the ClickHouse environment.
 
 ```sh
 cd runs/study
-../../build/seekdiff report source-narrow-clickhouse-default-1.jsonl source-narrow-clickhouse-both-1.jsonl --parquet source.index.json -o taxi.html
+../../build/seekdiff report yellow-narrow-clickhouse-schema-1.jsonl yellow-narrow-clickhouse-both-1.jsonl --parquet yellow.index.json -o yellow.html
 ../../build/seekdiff report original-zone74-duck-default-1.jsonl sorted-zone74-duck-default-1.jsonl --parquet original.index.json --parquet sorted.index.json -o layout.html
 ../../build/seekdiff report gap-8192-gap-arrow-default_old-1.jsonl gap-8192-gap-arrow-default_new-1.jsonl --parquet gap-8192.index.json -o upgrade.html
 ```
