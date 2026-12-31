@@ -266,6 +266,10 @@ class Integration(unittest.TestCase):
                      ["check", "--baseline", a, a, "--max-get-increase", "-2"]]:
             command(*args, expected=2)
         original = a.read_text()
+        rows=list(map(json.loads,original.splitlines()))
+        rows[1]["request"],rows[2]["request"]=2,1
+        a.write_text("".join(json.dumps(row)+"\n" for row in rows))
+        command("inspect",a,expected=2)
         for contents in ["", "{", original.replace('"seekdiff":1', '"seekdiff":2'),
                          original.replace('"written":6', '"written":7'),
                          original.replace('"offset":0', '"offset":-1'),

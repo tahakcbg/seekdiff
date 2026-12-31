@@ -3,9 +3,9 @@
 #include <charconv>
 #include <fstream>
 #include <limits>
+#include <queue>
 #include <set>
 #include <unordered_map>
-#include <unordered_set>
 
 namespace sd {
 namespace {
@@ -76,21 +76,19 @@ bool Limit::exceeded(Num before, Num after) const {
 namespace {
 struct Reader {
     Run run;
-    Points times;
+    struct Timing {
+        Num id, start, end;
+    };
+    std::vector<Timing> times;
     std::unordered_map<Num, Num> connections;
-    std::unordered_set<Num> ids;
-    Num last_end = 0, max_id = 0;
+    Num last_end = 0;
     void event(const json::object &o) {
         auto id = number(o, "request"), c = number(o, "connection");
         auto start = number(o, "start_ns"), end = number(o, "end_ns");
-        require(id && c && ids.insert(id).second, "invalid request or connection ID");
-        max_id = std::max(max_id, id);
+        require(id && c, "invalid request or connection ID");
         require(start >= connections[c] && start <= end && end >= last_end, "invalid timing");
         connections[c] = last_end = end;
-        if (end > start) {
-            times.emplace_back(start, 1);
-            times.emplace_back(end, -1);
-        }
+        times.push_back({id, start, end});
         auto path = string(o, "path"), method = string(o, "method");
         auto status = number(o, "status"), off = number(o, "offset"), len = number(o, "length"),
              written = number(o, "written");
@@ -153,8 +151,7 @@ struct Reader {
     std::vector<CheckRange> pending;
     std::set<std::string> opened;
     void finish(const json::object &o) {
-        require(o.at("end").as_bool() && number(o, "requests") == max_id &&
-                    max_id == static_cast<Num>(ids.size()),
+        require(o.at("end").as_bool() && number(o, "requests") == static_cast<Num>(times.size()),
                 "request count mismatch");
         run.exit = number(o, "exit");
         auto elapsed = number(o, "elapsed_ns");
@@ -178,8 +175,13 @@ struct Reader {
             std::sort(f.selections.begin(), f.selections.end());
             std::sort(f.points.begin(), f.points.end());
             auto &unique = f.metrics["unique"];
-            for (auto s : differences({}, f.points))
-                add(unique, s.end - s.start);
+            Num depth = 0, previous = 0;
+            for (auto [pos, delta] : f.points) {
+                if (depth)
+                    add(unique, pos - previous);
+                depth += delta;
+                previous = pos;
+            }
             f.metrics["repeated"] = f.metrics["bytes"] - unique;
             for (auto &[name, count] : f.metrics)
                 add(run.totals[name], count);
@@ -190,10 +192,18 @@ struct Reader {
                         plan.length == expected.length,
                     "range and selection disagree");
         }
-        std::sort(times.begin(), times.end());
-        Num peak = 0, active = 0;
-        for (auto [time, delta] : times)
-            peak = std::max(peak, active += delta);
+        std::sort(times.begin(), times.end(), [](auto a, auto b) { return a.id < b.id; });
+        std::priority_queue<Num, std::vector<Num>, std::greater<>> active;
+        Num peak = 0, previous = 0, next = 1;
+        for (auto [id, start, end] : times) {
+            require(id == next++ && start >= previous, "invalid dispatch order");
+            previous = start;
+            while (!active.empty() && active.top() <= start)
+                active.pop();
+            if (start < end)
+                active.push(end);
+            peak = std::max(peak, static_cast<Num>(active.size()));
+        }
         run.totals["peak"] = peak;
         run.totals["connections"] = static_cast<Num>(connections.size());
         run.totals["elapsed_ns"] = elapsed;
