@@ -3,18 +3,17 @@
 seekdiff records how an application reads files over HTTP. It can compare
 two runs and fail CI when requests or transferred bytes go over a budget.
 
-We turned on PyArrow pre-buffering for four columns of a 65,536-row Parquet
-file. The values came back identical and GETs dropped from 257 to 2, but the
-body bytes nearly doubled. This excerpt is from the small demo below:
+In one case a ClickHouse query returned the same 56,551 NYC taxi rows after
+we changed two reader settings. The reader issued **two more GETs**, yet the
+server wrote **92.3% fewer body bytes**. The [case study](STUDY.md) isolates
+each setting.
 
 ```text
 metric                  before           after          change    percent
-get                        257               2            -255     -99.2%
-bytes                  1128704         2187719        +1059015      93.8%
-unique                 1118318         2169027        +1050709      94.0%
-repeated                 10386           18692           +8306      80.0%
-
-FAIL  bytes +1059015  max increase 10%
+get                          4               6              +2      50.0%
+bytes                  2973195          227627        -2745568     -92.3%
+unique                 1362284          217971        -1144313     -84.0%
+repeated               1610911            9656        -1601255     -99.4%
 ```
 
 ## Build
@@ -44,7 +43,7 @@ recordings return `abcdef`, but the second one reads those six bytes in two
 requests, so the final check should exit 1.
 
 ```sh
-mkdir -p fixtures/text
+mkdir -p fixtures/text runs
 printf abcdefghij > fixtures/text/a
 build/seekdiff record --root fixtures/text --output before.jsonl -- \
   sh -ec 'curl -fsS -r 0-5 "$SEEKDIFF_URL/a"'
@@ -52,8 +51,29 @@ build/seekdiff record --root fixtures/text --output after.jsonl -- \
   sh -ec 'curl -fsS -r 0-2 "$SEEKDIFF_URL/a"; curl -fsS -r 3-5 "$SEEKDIFF_URL/a"'
 build/seekdiff inspect after.jsonl
 build/seekdiff compare before.jsonl after.jsonl
+build/seekdiff report after.jsonl -o runs/run.html
+build/seekdiff report before.jsonl after.jsonl -o runs/comparison.html
 build/seekdiff check --baseline before.jsonl --max-get-increase 10% after.jsonl
 ```
+
+Open `runs/comparison.html` directly in a browser
+(`open runs/comparison.html` on macOS or `xdg-open runs/comparison.html` on
+Linux). Only the candidate has a boundary at byte 3, while coverage and
+depth match. The file carries all of its data and code, including trace
+basenames and fixture paths, so you can open it without a server, the
+fixtures or a network connection.
+
+- Drag on the map to filter requests, and switch between written prefixes
+  and selected GET intervals. Click the offset interval to type exact
+  values.
+- Scroll to zoom and Shift-drag to pan, or focus the map and use +, − and
+  the arrow keys. To zoom to the bytes a request wrote, select it and press
+  Enter.
+- Use `/` to filter. `c:1` isolates connection 1 within each run, and
+  **Align starts** compares waterfalls from the first matching request.
+  Start and end values always use each run's own clock.
+- **All files** lists the changes per path, and **Run details** has the file
+  hashes.
 
 `record` starts an IPv4 loopback server on an available port and runs the
 command after `--` directly, with `SEEKDIFF_URL` set to the base URL (no
@@ -67,7 +87,7 @@ serves until SIGINT or SIGTERM. Anyone who can reach the local port can read
 the fixtures, so use a dedicated directory of files that are not sensitive
 and will not change.
 
-## CI and reports
+## CI checks
 
 ```sh
 build/seekdiff check --baseline before.jsonl after.jsonl --json \
@@ -88,10 +108,10 @@ build/seekdiff check --baseline before.jsonl after.jsonl --json \
   the layouts differ.
 - The exit code is 0 for success, 1 for a failed limit and 2 for an error.
   Errors include incompatible traces, a failed workload in either comparison
-  input and a check with an empty run. You can still look at a failed run
-  with `inspect`. `record` passes on the child's own exit status, which may
-  also be 1 or 2, or 128 + signal, so look at the recording status before
-  you run `check`.
+  input, a check with different pacing settings and a check with an empty
+  run. You can still look at a failed run with `inspect`. `record` passes on
+  the child's own exit status, which may also be 1 or 2, or 128 + signal, so
+  look at the recording status before you run `check`.
 - HTTP errors and interruptions are counted, and a child that succeeded can
   still have issued failed requests. Set limits for them if they matter to
   you.
@@ -115,7 +135,7 @@ request can change the selections and leave the depth as it was. Neither
 list tells you the order of reads. The [trace contract](TRACE.md) covers
 event timing and connection IDs.
 
-## Reproduce the Parquet experiments
+## Parquet demo
 
 The examples are pinned to Python 3.12 and use
 [uv](https://docs.astral.sh/uv/). You can run the small demo without
@@ -129,13 +149,15 @@ build/seekdiff record --root fixtures/small/original --output off.jsonl -- \
   .venv/bin/python examples/arrow_read.py small off
 build/seekdiff record --root fixtures/small/original --output on.jsonl -- \
   .venv/bin/python examples/arrow_read.py small on
+.venv/bin/python examples/parquet_index.py fixtures/small/original/data.parquet > fixtures/small.index.json
+build/seekdiff report off.jsonl on.jsonl --parquet fixtures/small.index.json -o runs/parquet.html
 build/seekdiff check --baseline off.jsonl --max-bytes-increase 10% on.jsonl
 ```
 
-The check is expected to fail, with the excerpt shown above. For the DuckDB
-examples, install its matching httpfs extension once while you have network
-access. After that you can run the standalone query, or regenerate all
-fixtures and repeat each case three times.
+The check fails because bytes increased 93.8%. For the DuckDB examples,
+install its matching httpfs extension once while you have network access.
+After that you can run the standalone query, or regenerate all fixtures and
+repeat each case three times.
 
 ```sh
 .venv/bin/python -c 'import duckdb; duckdb.sql("INSTALL httpfs")'
@@ -164,6 +186,10 @@ ahead of the odd columns puts the projected ones next to each other, so with
 pre-buffering the four reads per group became one, plus a footer read. In
 the small file, one read spanned the gaps between columns and overlapped the
 footer read.
+
+The [investigation notes](STUDY.md) cover the taxi experiment, the
+8,192-byte coalescing boundary, an Arrow version comparison and optional
+`record --delay-ms N --rate-kib N` pacing.
 
 ## Benchmarks
 

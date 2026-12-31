@@ -113,3 +113,66 @@ simulates cache policies, and
 runtimes. seekdiff runs any reader you give it against local fixtures and
 checks its HTTP activity offline. It needs no file format parser and no
 timing threshold.
+
+## Optional response pacing
+
+Without these options, the header and serving behavior stay as described
+above. If you supply either one, both values are stored in the header, where
+zero means disabled. Paced traces have their own policy name so that older
+readers reject them.
+
+```json
+{"seekdiff":1,"policy":"paced-single-range-v1","delay_ms":2,"rate_kib":1024}
+```
+
+- `record --delay-ms N` waits N milliseconds before writing each response
+  header, including HEAD and errors. It accepts 1 to 60,000.
+- `--rate-kib N` limits body writes per connection to N KiB/s (1 to
+  1,048,576). Before each chunk the session waits for its byte count divided
+  by the configured rate, rounded up to a nanosecond. Chunks are at most 64
+  KiB or one second of budget, whichever is smaller. A connection earns no
+  credit while idle, and several connections together can exceed the rate.
+  Timers yield to other sessions.
+- Both waits are inside service spans. Timer scheduling, file access and
+  socket backpressure can slow delivery further, and artificial service
+  delay does not measure RTT. Compare warns about different settings. Check
+  rejects a mismatch even when fixture changes are allowed.
+- If the run is cancelled, any remaining members of the workload process
+  group are killed when the direct child exits. Detached sessions are not
+  covered.
+
+## Offline report
+
+CMake embeds the browser sources in the executable. While it validates the
+trace, the C++ loader streams request fields to a temporary output. The
+report is published only after the footers and metadata have been validated
+and the same interval sweep that the CLI uses for differences has run,
+including equal covered spans. HTML stores 64-bit values as decimal strings,
+and JavaScript keeps them as BigInt until it needs final screen coordinates
+or formatted labels. HTML tag openers in embedded data are escaped, labels
+use text nodes, and the content security policy blocks remote resources.
+
+The map bins coverage conservatively. A pixel shows each run's maximum
+depth, on a logarithmic scale relative to the visible peak. The upper,
+middle and lower difference stripes show new, shared and removed bytes
+independently of each other. Purple means greater candidate depth above the
+center and greater baseline depth below it. GET ticks mark planned
+boundaries, and red marks interrupted prefixes. Tooltips distinguish an
+exact byte from pixel peaks. The repeated filter includes any request
+touching multiply written bytes.
+
+The waterfall gives nonempty spans a minimum visible width, so read exact
+nanoseconds in the inspector. Only the visible rows are rendered, but event
+data and spans still take memory proportional to the input.
+
+`--parquet INDEX.json` is repeatable. Generate an index for each distinct
+fixture with `examples/parquet_index.py` (Python 3.11+). An index is used
+only if its SHA-256 and size match a file in at least one input, and only
+bounded, nonoverlapping regions are accepted. It labels row groups and
+column chunks using dictionary and first-data offsets plus compressed sizes,
+and identifies the serialized footer including its trailer.
+
+These are physical extents. The index does not infer page boundaries,
+padding, indexes or logical row equivalence, and some gaps may have no
+label. A matching digest shows that this is the intended fixture. It does
+not make the labels of an untrusted index trustworthy.
