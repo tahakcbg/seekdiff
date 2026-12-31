@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from urllib.parse import urlsplit
 
@@ -294,6 +295,21 @@ class Integration(unittest.TestCase):
                          original + original]:
             a.write_text(contents)
             command("inspect", a, expected=2)
+
+    def test_cancel_group(self):
+        marker = self.base / "worker"
+        worker = ("import signal,time,sys; signal.signal(signal.SIGTERM,signal.SIG_IGN); "
+                  "print('ready',flush=True); time.sleep(.7); open(sys.argv[1],'w').close()")
+        leader = ("import subprocess,sys,time; "
+                  "subprocess.Popen([sys.executable,'-c',sys.argv[1],sys.argv[2]]); time.sleep(5)")
+        args = [BIN, "record", "--root", self.root, "--output", self.base / "out",
+                "--", sys.executable, "-c", leader, worker, marker]
+        with subprocess.Popen(args, stdout=subprocess.PIPE, text=True) as p:
+            self.assertEqual(p.stdout.readline(), "ready\n")
+            p.terminate()
+            self.assertEqual(p.wait(timeout=4), 143)
+        time.sleep(.85)
+        self.assertFalse(marker.exists())
 
     def test_failure_and_signal(self):
         bad = self.record("fail", 7)

@@ -54,15 +54,20 @@ class Child {
         if (pid > 0)
             kill(-pid, sig);
     }
-    std::optional<int> reap() {
+    std::optional<int> reap(bool cancelled) {
         if (pid < 0)
             return {};
         int status;
-        auto r = waitpid(pid, &status, WNOHANG);
-        if (r < 0 && errno != EINTR)
+        pid_t r;
+        do {
+            r = waitpid(pid, &status, WNOHANG);
+        } while (r < 0 && errno == EINTR);
+        if (r < 0)
             check(errno, "waitpid");
-        if (r <= 0)
+        if (!r)
             return {};
+        if (cancelled)
+            send(SIGKILL);
         pid = -1;
         return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
     }
@@ -196,7 +201,9 @@ struct Server {
             auto reply = prepare(root, req);
             auto res = header(reply, req);
             http::response_serializer<http::empty_body> sr{res};
-            if (pacing.delay_ms) {
+            if (!stream.socket().is_open())
+                ec = net::error::operation_aborted;
+            if (!ec && pacing.delay_ms) {
                 client.timer.expires_after(std::chrono::milliseconds(pacing.delay_ms));
                 co_await client.timer.async_wait(token);
             }
@@ -209,6 +216,10 @@ struct Server {
             auto body = reply.method == "GET" ? length : 0;
             while (!ec && written < body) {
                 auto chunk = std::min<Num>(body - written, data.size());
+                if (!stream.socket().is_open()) {
+                    ec = net::error::operation_aborted;
+                    break;
+                }
                 if (pacing.rate_kib) {
                     auto rate = pacing.rate_kib * 1024;
                     chunk = std::min(chunk, rate);
@@ -306,7 +317,7 @@ struct Server {
                         child.send(SIGKILL);
                 });
             }
-            if (auto status = child.reap()) {
+            if (auto status = child.reap(interrupted != 0)) {
                 result = interrupted ? 128 + interrupted : *status;
                 stop();
             } else
