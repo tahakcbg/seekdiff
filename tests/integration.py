@@ -60,6 +60,9 @@ def workload(mode):
         second.close()
         response.close()
         c.close()
+    elif mode == "twice":
+        request(c)
+        request(c)
     elif mode == "head":
         request(c, "HEAD")
     elif mode == "special":
@@ -339,6 +342,24 @@ class Integration(unittest.TestCase):
         command("record", "--delay-ms", "5", *self.record_args("parallel")[2:])
         totals = json.loads(command("inspect", self.base / "parallel", "--json"))["totals"]
         self.assertGreater(totals["peak"], 1)
+
+    def test_help(self):
+        self.assertIn("--version", command("--help"))
+        for name in ["serve", "record", "report", "compare", "inspect", "check"]:
+            for flag in ["--help", "-h"]:
+                self.assertIn("seekdiff " + name, command(name, flag))
+        self.assertIn("--max-full-increase", command("check", "-h"))
+        command("unknown", "--help", expected=2)
+
+    def test_full_limits(self):
+        zero, one, two = map(self.record, ["before", "other", "twice"])
+        for before, after, limit, code in [
+            (zero, zero, "0%", 0), (zero, one, "100%", 1), (zero, one, "1", 0),
+            (one, two, "0", 1), (one, two, "1", 0), (one, two, "99%", 1),
+            (one, two, "100%", 0), (two, one, "0", 0)]:
+            result = command("check", "--baseline", before, after, "--max-full-increase",
+                             limit, "--json", expected=code)
+            self.assertEqual(json.loads(result)["checks"]["full"]["passed"], code == 0)
 
     def test_invalid(self):
         a = self.record("before")

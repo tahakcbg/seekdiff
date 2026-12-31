@@ -8,32 +8,60 @@
 
 namespace {
 using namespace std::literals;
-constexpr auto help = R"(seekdiff 0.1.0-rc1
-Usage:
-  seekdiff serve ROOT
-  seekdiff record --root DIR --output TRACE [--delay-ms N] [--rate-kib N] -- COMMAND [ARG...]
-
-  seekdiff report [BEFORE] TRACE -o FILE.html [--parquet INDEX.json]...
-  seekdiff inspect TRACE [--all] [--json]
-  seekdiff compare BEFORE AFTER [--all] [--json]
-  seekdiff check --baseline BEFORE AFTER LIMIT... [--allow-fixture-changes] [--all] [--json]
-
+constexpr std::string_view version = "seekdiff 0.1.0-rc1";
+struct Usage {
+    std::string_view command, arguments, description;
+};
+constexpr Usage commands[] = {
+    {"serve", "ROOT", "Serve fixtures on loopback until interrupted."},
+    {"record", "--root DIR --output TRACE [--delay-ms N] [--rate-kib N] -- COMMAND [ARG...]",
+     "Pass SEEKDIFF_URL to COMMAND. Write TRACE outside DIR."},
+    {"report", "[BEFORE] TRACE -o FILE.html [--parquet INDEX.json]...",
+     "Write an offline HTML report for one recording or a comparison."},
+    {"inspect", "TRACE [--all] [--json]", "Summarize requests and written ranges."},
+    {"compare", "BEFORE AFTER [--all] [--json]", "Compare totals and ranges per file."},
+    {"check", "--baseline BEFORE AFTER LIMIT... [--allow-fixture-changes] [--all] [--json]",
+     "Exit 1 if any increase exceeds its limit. Exit 2 on errors."},
+};
+constexpr auto limits = R"(
 Limits accept integers or integer percentages, e.g. --max-get-increase 10%
   --max-get-increase N     --max-bytes-increase N
   --max-head-increase N    --max-requests-increase N
   --max-errors-increase N  --max-interrupted-increase N
   --max-unique-increase N  --max-repeated-increase N
-
-The child receives SEEKDIFF_URL. Serve prints the URL and waits for Ctrl-C.
+  --max-full-increase N
 )";
+
+void help(std::string_view command = {}) {
+    if (command.empty())
+        std::cout << version << "\nUsage:\n  seekdiff --version\n  seekdiff COMMAND --help\n";
+    for (auto &entry : commands) {
+        if (!command.empty() && entry.command != command)
+            continue;
+        std::cout << "  seekdiff " << entry.command << " " << entry.arguments << '\n';
+        if (!command.empty()) {
+            std::cout << entry.description << '\n';
+            if (command == "check")
+                std::cout << limits;
+            return;
+        }
+    }
+    if (!command.empty())
+        throw std::runtime_error("unknown command: " + std::string(command));
+    std::cout << limits;
+}
 int execute(int argc, char **argv) {
     if (argc == 1 || argv[1] == "--help"sv || argv[1] == "-h"sv) {
-        std::cout << help;
+        help();
         return argc == 1 ? 2 : 0;
     }
     std::string_view cmd = argv[1];
-    if (cmd == "--version") {
-        std::cout << "seekdiff 0.1.0-rc1\n";
+    if (argc == 2 && cmd == "--version") {
+        std::cout << version << '\n';
+        return 0;
+    }
+    if (argc == 3 && (argv[2] == "--help"sv || argv[2] == "-h"sv)) {
+        help(cmd);
         return 0;
     }
     if (cmd == "serve" && argc == 3)
@@ -111,7 +139,7 @@ int execute(int argc, char **argv) {
             else if (cmd == "check" && arg.starts_with("--max-") && arg.ends_with("-increase") &&
                      arg.size() > 15) {
                 std::string key(arg.substr(6, arg.size() - 15));
-                if (!sd::Profile{}.metrics.contains(key) || key == "partial" || key == "full" ||
+                if (!sd::Profile{}.metrics.contains(key) || key == "partial" ||
                     options.limits.contains(key))
                     throw std::runtime_error("invalid or duplicate limit: " + key);
                 auto v = value();
