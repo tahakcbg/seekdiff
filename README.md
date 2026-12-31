@@ -196,12 +196,43 @@ The [investigation notes](STUDY.md) cover the taxi experiment, the
 `python3 bench/measure.py build/seekdiff` has a Python HTTP client send
 10,000 sequential 4 KiB GETs on one connection to a temporary 1 MiB file. On
 an M4 Pro (macOS arm64, Apple Clang 21 Release), five alternating trials
-gave medians of 14,718 GET/s serving and 14,602 recording (+0.8% elapsed).
+gave medians of 14,791 GET/s serving and 14,850 recording (−0.4% elapsed).
 That difference is within run-to-run variation. The time includes client
 work but not startup or final hashing.
 
 We also fed a 100,000-event recording (20.8 MB) to five fresh processes per
-mode. Median JSON inspection took 103 ms, and comparing the trace with
-itself (200,000 events) took 199 ms. Both were measured with a warm cache
+mode. Median JSON inspection took 128 ms, and comparing the trace with
+itself (200,000 events) took 268 ms. Both were measured with a warm cache
 and include CLI startup. Loopback timings cannot predict object-store
 latency.
+
+`python3 bench/finalize.py build/seekdiff` records one HEAD and subtracts
+trace elapsed time from process wall time. Over two sets of five trials, the
+median for a warm 128 MiB file was 55 to 106 ms above the empty control.
+That covers final hashing and process overhead. File reads and trace writes
+are still synchronous, so keep the fixture and trace on local storage.
+
+### Offline report
+
+Once you have Chrome and the example virtual environment, run
+
+```sh
+uv pip install --python .venv/bin/python playwright==1.66.1
+.venv/bin/python tests/browser.py build/seekdiff
+.venv/bin/python bench/browser.py build/seekdiff
+```
+
+These are medians of three runs on the same machine, in headless Chrome 159
+at 1440×900. Each synthetic trace covers a single file larger than 2⁵⁴
+bytes, with overlapping reads near both ends. Every sample opens a fresh
+offline page.
+
+| Events | HTML | Generate | Open | Zoom | Reset | Sort | Filter | Select | JS heap |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100,000 | 17.6 MB | 258 ms | 687 ms | 33 ms | 36 ms | 31 ms | 34 ms | 32 ms | 35.6 MiB |
+| 250,000 | 44.3 MB | 603 ms | 1,563 ms | 32 ms | 51 ms | 65 ms | 36 ms | 33 ms | 87.1 MiB |
+
+Open and interaction times include two animation frames after the navigation
+or scripted action. The heap column is live JavaScript memory after an
+explicit GC. Total browser memory, and the peak while loading, can be
+substantially higher.
