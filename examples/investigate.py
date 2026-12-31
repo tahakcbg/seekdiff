@@ -110,8 +110,19 @@ def workload(engine, layout, query, setting):
     else:
         import chdb
         version = str(chdb.query("SELECT version()", "CSV")).strip().strip('"')
-        settings = dict(max_threads=1, chdb=chdb.__version__)
-        statement = sql.format(f"url('{url}', Parquet)") + " SETTINGS max_threads=1"
+        threshold = int(str(chdb.query(
+            "SELECT value FROM system.settings WHERE name = 'remote_read_min_bytes_for_seek'",
+            "TSV")))
+        schema = ""
+        if setting in ("schema", "both"):
+            schema = (", 'VendorID Nullable(Int32), PULocationID Nullable(Int32), "
+                      "DOLocationID Nullable(Int32), payment_type Nullable(Int64)'")
+        statement = sql.format(f"url('{url}', Parquet{schema})") + " SETTINGS max_threads=1"
+        if setting in ("seek", "both"):
+            threshold = 8192
+            statement += f", remote_read_min_bytes_for_seek={threshold}"
+        settings = dict(max_threads=1, chdb=chdb.__version__, explicit_schema=bool(schema),
+                        remote_read_min_bytes_for_seek=threshold)
         data = chdb.query(statement, "Arrow")
         result = rows(pa.ipc.open_file(data.bytes()).read_all())
     reference = fixture(layout if query == "gap" else "source")
@@ -164,6 +175,8 @@ def study():
     args = parser.parse_args()
     RUNS.mkdir(parents=True, exist_ok=True)
     cases = []
+    if args.repeat < 1:
+        parser.error("--repeat must be positive")
     if args.case == "pacing":
         gap_file(8192)
         for rate in [1024, 16384]:
@@ -178,6 +191,9 @@ def study():
                               ("sorted", "zone74")]:
             for python, engine, setting in readers:
                 cases.append((python, engine, layout, query, setting))
+        if args.clickhouse_python:
+            for setting in ["schema", "seek", "both"]:
+                cases.append((args.clickhouse_python, "clickhouse", "source", "narrow", setting))
     elif args.case == "threshold":
         for n in [4096, 8191, 8192, 8193, 16384]:
             gap_file(n)
