@@ -18,6 +18,8 @@ from parquet_index import index
 
 SOURCE = "https://d37ci6vzurychx.cloudfront.net/trip-data/green_tripdata_2024-01.parquet"
 SHA = "1512a953bed564ac68dcb622827424dfb4f68ad93c2a4572e50ef6ab0b09c1ad"
+YELLOW = SOURCE.replace("green_", "yellow_")
+YELLOW_SHA = "c4d59da7bbc8abaeeeb1727947ee93d9891a71acb42854bd80db1571b2030510"
 ROOT = Path("fixtures/study")
 RUNS = Path("runs/study")
 NARROW = ["VendorID", "PULocationID", "DOLocationID", "payment_type"]
@@ -32,16 +34,29 @@ def fixture(layout):
     return directory / "data.parquet"
 
 
-def taxi():
-    path = fixture("source")
+def download(layout, url, digest, limit):
+    path = fixture(layout)
     if not path.exists():
-        with urllib.request.urlopen(SOURCE, timeout=30) as response:
-            data = response.read(2_000_000)
-        if hashlib.sha256(data).hexdigest() != SHA:
-            raise ValueError("unexpected TLC download")
+        with urllib.request.urlopen(url, timeout=90) as response:
+            data = response.read(limit)
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(f"unexpected TLC download from {url}")
         path.write_bytes(data)
-    if hashlib.sha256(path.read_bytes()).hexdigest() != SHA:
-        raise ValueError("TLC file changed")
+    with path.open("rb") as f:
+        if hashlib.file_digest(f, "sha256").hexdigest() != digest:
+            raise ValueError(f"TLC file changed: {path}")
+    return path
+
+
+def yellow():
+    path = download("yellow", YELLOW, YELLOW_SHA, 50_000_000)
+    table = pq.read_table(path, use_threads=False)
+    pq.write_table(table.sort_by("PULocationID"), fixture("yellow-sorted"),
+                   compression="snappy", row_group_size=262144)
+
+
+def taxi():
+    path = download("source", SOURCE, SHA, 2_000_000)
     table = pq.read_table(path)
     for layout, data in [("original", table), ("sorted", table.sort_by("PULocationID"))]:
         pq.write_table(data, fixture(layout), compression="snappy", row_group_size=4096)
@@ -78,6 +93,15 @@ def canonical(result):
     return sorted(result, key=lambda row: tuple((v is None, v) for v in row))
 
 
+def sorted_integers(table, selective=False):
+    if any(c.null_count or not pa.types.is_integer(c.type) for c in table.columns):
+        raise ValueError("expected non-null integer columns in yellow taxi projection")
+    values = np.column_stack([c.to_numpy() for c in table.columns])
+    if selective:
+        values = values[values[:, 1] == 74]
+    return values[np.lexsort(values.T[::-1])]
+
+
 def workload(engine, layout, query, setting):
     pa.set_cpu_count(1)
     pa.set_io_thread_count(1)
@@ -95,7 +119,6 @@ def workload(engine, layout, query, setting):
                                        use_threads=False, **kwargs)
             else:
                 actual = pq.ParquetFile(source, **kwargs).read(columns=columns, use_threads=False)
-        result = rows(actual)
         version = pa.__version__
         settings = dict(pre_buffer=kwargs.get("pre_buffer", inspect.signature(pq.ParquetFile)
                                               .parameters["pre_buffer"].default),
@@ -106,7 +129,7 @@ def workload(engine, layout, query, setting):
         settings = dict(threads=1, enable_external_file_cache=False, enable_http_metadata_cache=False)
         with duckdb.connect(config=settings) as db:
             db.execute("LOAD httpfs")
-            result = db.execute(sql.format("read_parquet(?)"), [url]).fetchall()
+            actual = db.execute(sql.format("read_parquet(?)"), [url]).fetch_arrow_table()
     else:
         import chdb
         from importlib import metadata
@@ -115,25 +138,30 @@ def workload(engine, layout, query, setting):
             "SELECT value FROM system.settings WHERE name = 'remote_read_min_bytes_for_seek'",
             "TSV")))
         schema = ""
-        if setting in ("schema", "both"):
+        if setting in ("schema", "both") or setting.isdecimal():
             schema = (", 'VendorID Nullable(Int32), PULocationID Nullable(Int32), "
                       "DOLocationID Nullable(Int32), payment_type Nullable(Int64)'")
         statement = sql.format(f"url('{url}', Parquet{schema})") + " SETTINGS max_threads=1"
-        if setting in ("seek", "both"):
-            threshold = 8192
+        if setting in ("seek", "both") or setting.isdecimal():
+            threshold = int(setting) if setting.isdecimal() else 8192
             statement += f", remote_read_min_bytes_for_seek={threshold}"
         settings = dict(max_threads=1, chdb=metadata.version("chdb"),
                         chdb_core=metadata.version("chdb-core"), explicit_schema=bool(schema),
                         remote_read_min_bytes_for_seek=threshold)
         data = chdb.query(statement, "Arrow")
-        result = rows(pa.ipc.open_file(data.bytes()).read_all())
-    reference = fixture(layout if query == "gap" else "source")
-    expected = rows(pq.read_table(reference, columns=columns, use_threads=False))
-    if selective:
-        expected = [row for row in expected if row[1] == 74]
-    if canonical(expected) != canonical(result):
+        actual = pa.ipc.open_file(data.bytes()).read_all()
+    if layout.startswith("yellow"):
+        reference = pq.read_table(fixture("yellow"), columns=columns, use_threads=False)
+        match = np.array_equal(sorted_integers(reference, selective), sorted_integers(actual))
+    else:
+        reference = fixture(layout if query == "gap" else "source")
+        expected = rows(pq.read_table(reference, columns=columns, use_threads=False))
+        if selective:
+            expected = [row for row in expected if row[1] == 74]
+        match = canonical(expected) == canonical(rows(actual))
+    if not match:
         raise ValueError(f"result differs from reference for {engine}/{query}")
-    print(json.dumps(dict(reader=engine, version=version, settings=settings, rows=len(result))))
+    print(json.dumps(dict(reader=engine, version=version, settings=settings, rows=actual.num_rows)))
 
 
 def capture(args, python, engine, layout, query, setting, trial, rate=None):
@@ -158,9 +186,11 @@ def capture(args, python, engine, layout, query, setting, trial, rate=None):
     span_ms = (max(e["end_ns"] for e in events) - min(e["start_ns"] for e in events)) / 1e6
     key = layout + ".index.json"
     (RUNS / key).write_text(json.dumps(index(fixture(layout))))
+    source = YELLOW if layout.startswith("yellow") else SOURCE
     info.update(workload=query, layout=layout, repetition=trial, columns=PROJECTIONS[query],
-                source="generated" if query == "gap" else SOURCE, fixture=footer["files"],
-                serving=header, request_window_ms=span_ms, trace=trace.name, trace_sha256=hashlib.sha256(trace.read_bytes()).hexdigest(),
+                source="generated" if query == "gap" else source,
+                fixture=footer["files"], serving=header, request_window_ms=span_ms,
+                trace=trace.name, trace_sha256=hashlib.sha256(trace.read_bytes()).hexdigest(),
                 totals=totals, writer=pa.__version__)
     trace.with_suffix(".manifest.json").write_text(json.dumps(info, indent=2)+"\n")
     print(name, info["version"], info["rows"], round(span_ms, 2), *(totals[k] for k in
@@ -170,7 +200,8 @@ def capture(args, python, engine, layout, query, setting, trial, rate=None):
 def study():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
-    parser.add_argument("case", choices=["readers", "threshold", "versions", "pacing"])
+    parser.add_argument("case", choices=["readers", "threshold", "versions",
+                                         "pacing", "yellow", "boundaries"])
     parser.add_argument("--clickhouse-python")
     parser.add_argument("--older-python")
     parser.add_argument("--repeat", type=int, default=3)
@@ -179,7 +210,24 @@ def study():
     cases = []
     if args.repeat < 1:
         parser.error("--repeat must be positive")
-    if args.case == "pacing":
+    if args.case in ("yellow", "boundaries") and not args.clickhouse_python:
+        parser.error(f"{args.case} needs --clickhouse-python")
+    if args.case == "boundaries":
+        taxi()
+        for threshold in [8192, 8530, 8531, 8656, 8657, 20199, 20200]:
+            cases.append((args.clickhouse_python, "clickhouse", "source", "narrow", str(threshold)))
+        for layout in ["original", "sorted"]:
+            cases.append((args.clickhouse_python, "clickhouse", layout, "zone74", "schema"))
+        cases.append((sys.executable, "duck", "sorted", "narrow", "default"))
+    elif args.case == "yellow":
+        yellow()
+        for layout, query in [("yellow", "narrow"), ("yellow-sorted", "narrow"),
+                              ("yellow-sorted", "zone74")]:
+            for setting in ["default", "schema", "seek", "both"]:
+                cases.append((args.clickhouse_python, "clickhouse", layout, query, setting))
+            for reader, setting in [("duck", "default"), ("arrow", "on")]:
+                cases.append((sys.executable, reader, layout, query, setting))
+    elif args.case == "pacing":
         gap_file(8192)
         for rate in [1024, 16384]:
             for setting in ("on", "off"):
