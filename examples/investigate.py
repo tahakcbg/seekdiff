@@ -109,6 +109,7 @@ def workload(engine, layout, query, setting):
             result = db.execute(sql.format("read_parquet(?)"), [url]).fetchall()
     else:
         import chdb
+        from importlib import metadata
         version = str(chdb.query("SELECT version()", "CSV")).strip().strip('"')
         threshold = int(str(chdb.query(
             "SELECT value FROM system.settings WHERE name = 'remote_read_min_bytes_for_seek'",
@@ -121,7 +122,8 @@ def workload(engine, layout, query, setting):
         if setting in ("seek", "both"):
             threshold = 8192
             statement += f", remote_read_min_bytes_for_seek={threshold}"
-        settings = dict(max_threads=1, chdb=chdb.__version__, explicit_schema=bool(schema),
+        settings = dict(max_threads=1, chdb=metadata.version("chdb"),
+                        chdb_core=metadata.version("chdb-core"), explicit_schema=bool(schema),
                         remote_read_min_bytes_for_seek=threshold)
         data = chdb.query(statement, "Arrow")
         result = rows(pa.ipc.open_file(data.bytes()).read_all())
