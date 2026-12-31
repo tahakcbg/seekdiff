@@ -38,14 +38,20 @@ missing, the trace is unusable.
   fingerprinting.
 - The footer gives the child exit code (128 + signal for signal death) and
   the SHA-256 of each opened regular fixture, so the fixtures must not
-  change during a run. Before you interpret offsets across runs, check that
-  the content at the same path is the same.
+  change during a run. Digests are written as 64 lowercase hex digits.
+  Readers accept either case, even mixed, but URL percent escapes still use
+  uppercase hex.
+- When both runs requested a path, `same` requires matching digests and
+  sizes. If either fingerprint is missing, the result is `unverified`, even
+  if both requests returned 404. The HTML report hides the delta track for
+  changed or unverified files until you select **Compare physical offsets**.
 
 ## Serving policy
 
-The server answers GET and HEAD over HTTP/1.0 and HTTP/1.1, and serves only
-regular files. Encoded separators, dot components and control characters are
-rejected. Each path component is pinned with directory descriptors and
+The server answers GET and HEAD over HTTP/1.0 and HTTP/1.1. Its root has to
+be a real directory. Requests for sockets, FIFOs, directories and symlinks
+return 404, and encoded separators, dot components and control characters
+are rejected. Each path component is pinned with directory descriptors and
 `openat` with `O_NOFOLLOW`.
 
 Names are case-sensitive in the trace even on a case-insensitive volume.
@@ -79,11 +85,17 @@ outstanding write callbacks finish their accounting, so if your command
 starts worker processes, have it wait for them. Standalone serve gives
 active responses two seconds to drain.
 
-Recording streams events to a temporary file. At the end seekdiff scans each
-observed file once, including sparse holes, and checks its metadata for
-changes. For large fixtures this extra I/O can take most of the total
-runtime. Nothing is published if a hash is interrupted or a file turns out
-to have changed.
+Before it starts the workload, the recorder checks the resolved output
+parent and its ancestors against the open fixture root. Don't move these
+directories during a run. The workload runs with your permissions and can
+modify files itself.
+
+Recording streams events to a private temporary file beside the output, then
+publishes it with an atomic rename and owner-only access. Reports work the
+same way. At the end seekdiff scans each observed file once, including
+sparse holes, and checks its metadata for changes. For large fixtures this
+extra I/O can take most of the total runtime. Nothing is published if a hash
+is interrupted or a file turns out to have changed.
 
 The loader validates the schema, IDs, timing, lengths and selected ranges.
 It sorts interval endpoints per path, sums coincident changes in depth and
@@ -161,7 +173,9 @@ boundaries, and red marks interrupted prefixes. Tooltips distinguish an
 exact byte from pixel peaks. The repeated filter includes any request
 touching multiply written bytes.
 
-The waterfall gives nonempty spans a minimum visible width, so read exact
+By default the waterfall aligns each run at its first matching request.
+Clear **Align starts** to see differences in startup time. Zero-length spans
+use a one-pixel tick and others are at least two pixels wide, so read exact
 nanoseconds in the inspector. Only the visible rows are rendered, but event
 data and spans still take memory proportional to the input.
 

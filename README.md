@@ -1,26 +1,37 @@
 # seekdiff
 
-seekdiff records how an application reads files over HTTP. It can compare
-two runs and fail CI when requests or transferred bytes go over a budget.
+seekdiff shows what a file reader really asks for over HTTP. It serves a
+local directory on loopback, runs your reader against it and records every
+request it parses. You can then compare two traces to see which files and
+byte ranges changed, or set limits on GETs and body bytes in CI.
 
-In one case a ClickHouse query returned the same 56,551 NYC taxi rows after
-we changed two reader settings. The reader issued **two more GETs**, yet the
-server wrote **92.3% fewer body bytes**. The [case study](STUDY.md) isolates
-each setting.
+In one case a ClickHouse query returned the same 56,551 NYC green taxi rows
+with **two more GETs and 92.3% fewer body bytes**. The Parquet file is
+1,362,284 bytes, which is smaller than ClickHouse's 4 MiB seek threshold,
+and with schema inference the server ended up writing the entire file before
+the scan even started. Supplying the schema and lowering the threshold to 8
+KiB cut writes from 2,973,195 to 227,627 bytes.
 
-```text
-metric                  before           after          change    percent
-get                          4               6              +2      50.0%
-bytes                  2973195          227627        -2745568     -92.3%
-unique                 1362284          217971        -1144313     -84.0%
-repeated               1610911            9656        -1601255     -99.4%
-```
+The same trick doesn't always pay. On a 49,961,641-byte yellow taxi file,
+lowering the threshold with the schema supplied raised the GET count from 7
+to 19 and saved **zero bytes**. You can [reproduce both
+comparisons](STUDY.md#reproduction).
+
+![ClickHouse comparison showing skipped timestamp columns and six smaller GETs](docs/taxi.png)
+
+A reader's own profile can explain operator timing and internal I/O
+counters. seekdiff looks from the other side, at the HTTP requests that
+reach the same endpoint whichever reader you run. It counts the bytes that
+server socket writes accepted, so a client may have consumed fewer,
+especially if it cancelled a response. There is no proxy or traffic
+interception, and you don't need cloud credentials.
 
 ## Build
 
-You need a C++20 compiler, CMake 3.20+, Boost 1.81+ with JSON, and OpenSSL.
-The tests need Python 3.9+ and nothing outside its standard library. The
-executable itself has no Python, Arrow or database dependency.
+seekdiff builds on Linux and on macOS with Apple Silicon. You need a C++20
+compiler, CMake 3.20+, Boost 1.81+ with JSON, and OpenSSL. The tests need
+Python 3.9+ and nothing outside its standard library. The executable itself
+has no Python, Arrow or database dependency.
 
 - On macOS with Homebrew and the Xcode command line tools, run
   `brew install cmake boost openssl@3`.
@@ -69,9 +80,10 @@ fixtures or a network connection.
 - Scroll to zoom and Shift-drag to pan, or focus the map and use +, − and
   the arrow keys. To zoom to the bytes a request wrote, select it and press
   Enter.
-- Use `/` to filter. `c:1` isolates connection 1 within each run, and
-  **Align starts** compares waterfalls from the first matching request.
-  Start and end values always use each run's own clock.
+- Use `/` to filter. `c:1` isolates connection 1 within each run. By default
+  each waterfall starts at its first matching request; clear **Align
+  starts** to give both the same time origin. Start and end values always
+  use each run's own clock.
 - **All files** lists the changes per path, and **Run details** has the file
   hashes.
 
@@ -79,8 +91,13 @@ fixtures or a network connection.
 command after `--` directly, with `SEEKDIFF_URL` set to the base URL (no
 trailing slash). You have to point the reader at that URL yourself, because
 seekdiff can't see any other traffic. The child's output passes through and
-recorder diagnostics go to stderr. Keep the output outside the fixture tree.
-A completed recording replaces it atomically, even when the workload failed.
+recorder diagnostics go to stderr.
+
+Write the trace somewhere outside the fixture tree. Recording refuses
+symlink and hard-link targets. Traces and HTML reports replace their
+destinations atomically with private files (mode 0600 or stricter), even if
+the previous file was more widely readable. You can still get a trace from a
+workload that failed.
 
 For manual testing, `build/seekdiff serve fixtures/text` prints the URL and
 serves until SIGINT or SIGTERM. Anyone who can reach the local port can read
@@ -97,15 +114,18 @@ build/seekdiff check --baseline before.jsonl after.jsonl --json \
 - Limits apply to run totals. An integer allows that many additional units,
   and an integer percentage allows an increase relative to the baseline.
   Landing exactly on a limit passes. If the baseline is zero, any increase
-  fails a percentage limit. Every limit you set has to pass.
-  `build/seekdiff --help` lists the metrics.
+  fails a percentage limit. Every limit you set has to pass. To catch
+  additional GETs that select a full response, use `--max-full-increase 0`.
+  `build/seekdiff check -h` lists the rest.
 - A path that only one run requested counts as zero in the other. "New" and
   "removed" refer to observed requests, so a removed file may simply have
   gone unread.
 - A changed SHA-256 at a shared path blocks checks unless you specify
-  `--allow-fixture-changes`. Compare flags the change and still shows
-  offsets. Check the values your workload returns separately, above all when
-  the layouts differ.
+  `--allow-fixture-changes`. If one digest is missing, the path is
+  unverified, and going from known to unknown or back also blocks the check.
+  If both are unknown, give HTTP errors a limit of their own. Check the
+  values your workload returns separately, above all when the layouts
+  differ.
 - The exit code is 0 for success, 1 for a failed limit and 2 for an error.
   Errors include incompatible traces, a failed workload in either comparison
   input, a check with different pacing settings and a check with an empty
@@ -144,6 +164,7 @@ downloading a DuckDB extension.
 ```sh
 uv venv --python 3.12 .venv
 uv pip install -r examples/requirements.txt
+mkdir -p runs
 .venv/bin/python examples/fixtures.py --small
 build/seekdiff record --root fixtures/small/original --output off.jsonl -- \
   .venv/bin/python examples/arrow_read.py small off
@@ -214,7 +235,7 @@ are still synchronous, so keep the fixture and trace on local storage.
 
 ### Offline report
 
-Once you have Chrome and the example virtual environment, run
+The browser tests need Chrome and the example environment.
 
 ```sh
 uv pip install --python .venv/bin/python playwright==1.66.1
