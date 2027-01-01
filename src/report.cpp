@@ -1,4 +1,5 @@
 #include "report.hpp"
+#include <charconv>
 #include <iomanip>
 #include <iostream>
 #include <set>
@@ -40,13 +41,25 @@ std::vector<Span> selection_changes(const Profile &left, const Profile &right) {
     }
     return out;
 }
-json::array as_json(const std::vector<Span> &spans) {
-    json::array ranges;
-    ranges.reserve(spans.size());
-    for (auto s : spans)
-        ranges.emplace_back(json::object{
-            {"start", s.start}, {"end", s.end}, {"before", s.before}, {"after", s.after}});
-    return ranges;
+void write_json(const std::vector<Span> &spans) {
+    std::string chunk = "[";
+    auto field = [&](const char *name, Num n) {
+        char digits[20];
+        chunk += name;
+        chunk.append(digits, std::to_chars(digits, digits + sizeof digits, n).ptr);
+    };
+    for (const auto &s : spans) {
+        field(&s == spans.data() ? "{\"start\":" : ",{\"start\":", s.start);
+        field(",\"end\":", s.end);
+        field(",\"before\":", s.before);
+        field(",\"after\":", s.after);
+        chunk += '}';
+        if (chunk.size() >= 65536) {
+            std::cout << chunk;
+            chunk.clear();
+        }
+    }
+    std::cout << chunk << ']';
 }
 void print_ranges(const char *label, const std::vector<Span> &spans, bool comparing, bool all) {
     if (spans.empty())
@@ -110,7 +123,7 @@ int report(const Run *before, const Run &after, const Options &options) {
         else
             std::cerr << "seekdiff: serving configurations differ\n";
     }
-    json::object result, files, checks;
+    json::object result, checks;
     auto old = before ? &before->totals : nullptr;
     if (options.json) {
         result["totals"] = metrics(old, after.totals);
@@ -127,6 +140,9 @@ int report(const Run *before, const Run &after, const Options &options) {
         }
         if (before)
             result["baseline_exit"] = before->exit;
+        auto head = json::serialize(result);
+        head.pop_back();
+        std::cout << head << ",\"files\":{";
     } else {
         if (before)
             std::cout << "baseline exit " << before->exit << "   ";
@@ -150,6 +166,7 @@ int report(const Run *before, const Run &after, const Options &options) {
         for (auto &[path, f] : before->files)
             paths.insert(path);
     const Profile empty;
+    bool first = true;
     for (auto &path : paths) {
         bool a = before && before->files.contains(path), b = after.files.contains(path);
         auto &left = a ? before->files.at(path) : empty;
@@ -168,10 +185,15 @@ int report(const Run *before, const Run &after, const Options &options) {
         auto spans = differences(left.points, right.points);
         auto selections = selection_changes(left, right);
         if (options.json) {
-            files[path] = {{"state", state},
-                           {"metrics", metrics(before ? &left.metrics : nullptr, right.metrics)},
-                           {"ranges", as_json(spans)},
-                           {"selections", as_json(selections)}};
+            std::cout << (first ? "" : ",") << json::serialize(json::value(path)) << ":{\"state\":\""
+                      << state << "\",\"metrics\":"
+                      << json::serialize(metrics(before ? &left.metrics : nullptr, right.metrics))
+                      << ",\"ranges\":";
+            write_json(spans);
+            std::cout << ",\"selections\":";
+            write_json(selections);
+            std::cout << '}';
+            first = false;
         } else {
             std::cout << "\n" << (path.empty() ? "(rejected path)" : path) << "  " << state;
             for (auto key : {"get", "head", "bytes", "unique", "repeated"}) {
@@ -204,12 +226,12 @@ int report(const Run *before, const Run &after, const Options &options) {
     } else
         std::cerr << "seekdiff: " << error << "\n";
     if (options.json) {
-        result["files"] = std::move(files);
+        std::cout << '}';
         if (!error.empty())
-            result["error"] = error;
+            std::cout << ",\"error\":" << json::serialize(json::value(error));
         if (checking)
-            result["checks"] = std::move(checks);
-        std::cout << json::serialize(result) << "\n";
+            std::cout << ",\"checks\":" << json::serialize(checks);
+        std::cout << "}\n";
     }
     std::cout.flush();
     if (!std::cout)
