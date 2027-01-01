@@ -217,19 +217,19 @@ The [investigation notes](STUDY.md) cover the taxi experiment, the
 `python3 bench/measure.py build/seekdiff` has a Python HTTP client send
 10,000 sequential 4 KiB GETs on one connection to a temporary 1 MiB file. On
 an M4 Pro (macOS arm64, Apple Clang 21 Release), five alternating trials
-gave medians of 14,791 GET/s serving and 14,850 recording (−0.4% elapsed).
+gave medians of 15,211 GET/s serving and 15,301 recording (−0.6% elapsed).
 That difference is within run-to-run variation. The time includes client
-work but not startup or final hashing.
+work but not startup or final hashing. These command line figures are from 1
+January 2027.
 
 We also fed a 100,000-event recording (20.8 MB) to five fresh processes per
-mode. Median JSON inspection took 128 ms, and comparing the trace with
-itself (200,000 events) took 268 ms. Both were measured with a warm cache
-and include CLI startup. Loopback timings cannot predict object-store
-latency.
+mode. Median JSON inspection took 99 ms, and comparing the trace with itself
+(200,000 events) took 189 ms. Both were measured with a warm cache and
+include CLI startup. Loopback timings cannot predict object-store latency.
 
 `python3 bench/finalize.py build/seekdiff` records one HEAD and subtracts
-trace elapsed time from process wall time. Over two sets of five trials, the
-median for a warm 128 MiB file was 55 to 106 ms above the empty control.
+trace elapsed time from process wall time. In two sets of five trials, the
+median for a warm 128 MiB file was 46 ms above the empty control both times.
 That covers final hashing and process overhead. File reads and trace writes
 are still synchronous, so keep the fixture and trace on local storage.
 
