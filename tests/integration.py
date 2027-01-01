@@ -193,6 +193,7 @@ class Integration(unittest.TestCase):
         response = c.getresponse()
         self.server.terminate()
         self.assertEqual(len(response.read()), size)
+        self.assertEqual(self.server.wait(timeout=4), 0)
 
     def test_mutation(self):
         trace = self.base / "output"
