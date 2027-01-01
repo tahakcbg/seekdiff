@@ -1,13 +1,18 @@
 #include "files.hpp"
-#include <array>
+#include <atomic>
+#include <chrono>
 #include <fcntl.h>
 #include <filesystem>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <openssl/evp.h>
 #include <system_error>
+#include <vector>
 
 namespace sd {
 namespace {
+constexpr size_t max_hashers = 4;
 constexpr char hex[] = "0123456789ABCDEF";
 int digit(char c) {
     if (c >= '0' && c <= '9')
@@ -37,14 +42,15 @@ std::string decode(std::string_view s) {
         return {};
     return out;
 }
-std::string sha256(const File &file, const std::function<void()> &checkpoint) {
+std::string sha256(const File &file, const std::atomic<bool> &stop) {
     std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
     if (!ctx || EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1)
         throw std::runtime_error("cannot initialize SHA-256");
-    std::array<char, 262144> data;
+    std::vector<char> data(262144);
     for (Num pos = 0; pos < file.size;) {
-        checkpoint();
-        auto count = std::min<Num>(file.size - pos, data.size());
+        if (stop)
+            return {};
+        auto count = std::min<Num>(file.size - pos, static_cast<Num>(data.size()));
         auto n = read_at(file.fd.value, data.data(), static_cast<size_t>(count), pos);
         if (n <= 0 || EVP_DigestUpdate(ctx.get(), data.data(), static_cast<size_t>(n)) != 1)
             throw std::runtime_error("fixture fingerprint failed");
@@ -199,17 +205,55 @@ File Root::open_file(const std::string &path) {
             "\"" + std::to_string(std::hash<std::string>{}(stamp)) + "\""};
 }
 json::object Root::fingerprints(const std::function<void()> &checkpoint) {
-    json::object files;
-    for (const auto &[path, stamp] : stamps) {
+    struct Fixture {
+        std::string path, digest;
+        Num size = 0;
+    };
+    std::vector<Fixture> fixtures;
+    for (const auto &[path, stamp] : stamps)
+        fixtures.push_back({path, {}, 0});
+    std::mutex opening;
+    std::atomic<size_t> next = 0;
+    std::atomic<bool> stop = false;
+    auto reopen = [&](const std::string &path) {
+        std::lock_guard lock(opening);
         auto file = open_file(path);
         if (file.fd.value < 0)
             throw std::runtime_error("fixture disappeared: " + path);
-        auto digest = sha256(file, checkpoint);
+        return file;
+    };
+    auto work = [&] {
+        try {
+            for (size_t i; !stop && (i = next++) < fixtures.size();) {
+                auto &fixture = fixtures[i];
+                auto file = reopen(fixture.path);
+                fixture.size = file.size;
+                fixture.digest = sha256(file, stop);
+                reopen(fixture.path);
+            }
+        } catch (...) {
+            stop = true;
+            throw;
+        }
+    };
+    std::vector<std::future<void>> workers;
+    try {
+        for (size_t i = 0; i < std::min(max_hashers, fixtures.size()); ++i)
+            workers.push_back(std::async(std::launch::async, work));
+        for (auto &worker : workers)
+            do
+                checkpoint();
+            while (worker.wait_for(std::chrono::milliseconds(10)) != std::future_status::ready);
         checkpoint();
-        if (open_file(path).fd.value < 0)
-            throw std::runtime_error("fixture disappeared: " + path);
-        files[path] = {{"size", file.size}, {"sha256", digest}};
+    } catch (...) {
+        stop = true;
+        throw;
     }
+    for (auto &worker : workers)
+        worker.get();
+    json::object files;
+    for (const auto &fixture : fixtures)
+        files[fixture.path] = {{"size", fixture.size}, {"sha256", fixture.digest}};
     return files;
 }
 }

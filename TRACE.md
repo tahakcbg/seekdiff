@@ -93,9 +93,10 @@ modify files itself.
 Recording streams events to a private temporary file beside the output, then
 publishes it with an atomic rename and owner-only access. Reports work the
 same way. At the end seekdiff scans each observed file once, including
-sparse holes, and checks its metadata for changes. For large fixtures this
-extra I/O can take most of the total runtime. Nothing is published if a hash
-is interrupted or a file turns out to have changed.
+sparse holes, and checks its metadata for changes. Up to four files are
+hashed at a time. For large fixtures this extra I/O can take most of the
+total runtime. Nothing is published if a hash is interrupted or a file turns
+out to have changed.
 
 The loader validates the schema, IDs, timing, lengths and selected ranges.
 It sorts interval endpoints per path, sums coincident changes in depth and

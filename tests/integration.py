@@ -259,6 +259,39 @@ class Integration(unittest.TestCase):
         command("check", "--baseline", a, "--max-get-increase", "0", changed,
                 "--allow-fixture-changes")
 
+    def test_fingerprints(self):
+        expected = {}
+        for i in range(12):
+            data = bytes([i]) * (i * 100003)
+            (self.root / f"f{i}").write_bytes(data)
+            expected[f"/f{i}"] = dict(size=len(data), sha256=hashlib.sha256(data).hexdigest())
+        reads = ("import os,sys,urllib.request as u; "
+                 "[u.urlopen(os.environ['SEEKDIFF_URL']+p).read() for p in sys.argv[1:]]")
+        output = self.base / "many"
+        command("record", "--root", self.root, "--output", output, "--",
+                sys.executable, "-c", reads, *expected)
+        self.assertEqual(json.loads(output.read_text().splitlines()[-1])["files"], expected)
+
+    def test_cancel_fingerprints(self):
+        heads = ("import http.client,os,sys; from urllib.parse import urlsplit; "
+                 "c=http.client.HTTPConnection(urlsplit(os.environ['SEEKDIFF_URL']).netloc); "
+                 "[(c.request('HEAD',p),c.getresponse().read()) for p in sys.argv[1:]]; "
+                 "print('done',flush=True)")
+        names = [f"/huge{i}" for i in range(6)]
+        for name in names:
+            with (self.root / name[1:]).open("wb") as f:
+                f.truncate(2**38)
+        output = self.base / "cancelled"
+        args = [BIN, "record", "--root", self.root, "--output", output, "--",
+                sys.executable, "-c", heads, *names]
+        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as p:
+            self.assertEqual(p.stdout.readline(), "done\n")
+            time.sleep(.5)
+            p.terminate()
+            self.assertEqual(p.wait(timeout=3), 2)
+            self.assertIn("interrupted while fingerprinting", p.stderr.read())
+        self.assertFalse(output.exists())
+
     def test_special_entries(self):
         sock = socket.socket(socket.AF_UNIX)
         self.addCleanup(sock.close)
